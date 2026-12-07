@@ -1,0 +1,7 @@
+# The test suite compares program output byte for byte, so the line endings
+# of tests/expected/ must survive a clone unchanged. Everything is LF.
+* text=auto eol=lf
+
+# Binary-ish assets are left alone.
+*.jar binary
+*.png binary
