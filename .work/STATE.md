@@ -1,25 +1,29 @@
-# STATE - kpl-riscv (BTL Thuc hanh Chuong trinh Dich, IT3322E)
+# STATE — kpl-riscv (BTL Thực hành Chương trình Dịch, IT3322E)
 
-## Da xong
-- [x] Backend RISC-V viet lai: codegen.c, riscv.c/.h, instructions.h
-- [x] symtab.c: sizeOfType(), declareObject()
-- [x] parser.c: 2 sua toi thieu (RvJump*, genArrayElementAddress)
-- [x] 9/9 test pass byte-for-byte (tools/run_tests.py)
-- [x] 5 bai khong stdin doi chieu RARS 1.6 that: khop
-- [x] tools/rvsim.py (RV32I interpreter) + tools/run_tests.py
-- [x] README.md (174 dong), docs/DESIGN.md (211 dong)
-- [x] Makefile co target `make test`, .gitignore
+## Đã xong
 
-## Loi da sua (de nho)
-1. s0/s1 = 0 -> la kpl_stack, s1 -= 4
-2. s0 = s1 -> s0 = s1 + 4 (khung callee nam TREN dinh)
-3. RA ghi sau call -> ghi truoc, dung nhan .LretN
-4. RI/RC pop -> push a0
-5. Chi so mang nhan theo tu -> nhan 4 (byte)
-6. addi tran 12 bit -> emitAddImmediate (li t6 + add)
-7. Nhan dich cua call khong duoc in -> rvMarkTarget
-8. So sanh dung beq -> xor+sltiu/sltu, slt (+xori 1)
+- [x] Backend RISC-V viết lại: `src/codegen.c`, `src/riscv.c/.h`, `src/instructions.h`
+- [x] `src/symtab.c`: điền `sizeOfType()`, `declareObject()`
+- [x] `src/parser.c`: 2 sửa tối thiểu (kiểu `RvJump*`, gọi `genArrayElementAddress`)
+- [x] 9/9 test pass byte-for-byte qua `tools/run_tests.py`
+- [x] 5 bài không cần stdin đối chiếu RARS 1.6 thật: khớp
+- [x] `tools/rvsim.py` (thông dịch RV32I) + `tools/run_tests.py` + `tests/in`, `tests/expected`
+- [x] `README.md` (174 dòng), `docs/DESIGN.md` (211 dòng)
+- [x] `src/Makefile` có target `make test`; `.gitignore`, `.gitattributes` (EOL=LF)
+- [x] `git init` + commit; clone sạch build lại và test 9/9 pass
 
-## Con lai / tuy chon
-- Chua git init / commit (repo hien khong phai git)
-- Quota Gemini sau batch: xem gemini_quota
+## Lỗi đã sửa (ghi để nhớ khi vấn đáp)
+
+1. `s0`/`s1` khởi tạo 0 → phải `la` từ `kpl_stack`, `s1 -= 4`
+2. Đáy khung callee đặt bằng `s1` → phải `s1 + 4` (khung nằm TRÊN đỉnh)
+3. RA ghi sau khi gọi → phải ghi trước, bằng nhãn `.LretN`
+4. `RI`/`RC` pop → phải `push a0`
+5. Chỉ số mảng nhân theo từ → nhân 4 (byte)
+6. `addi` tràn immediate 12 bit → `emitAddImmediate` (`li t6` + `add`)
+7. Nhãn đích của `call` không được in → `rvMarkTarget`
+8. So sánh dùng `beq` → `xor`+`sltiu`/`sltu`, `slt` (+`xori 1`)
+
+## Việc còn có thể làm
+
+- Chạy thử các bài có stdin trên RARS GUI (thủ công) để đối chiếu thêm
+- Nếu giáo viên yêu cầu: thêm báo cáo PDF từ README + DESIGN
