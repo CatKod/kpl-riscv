@@ -108,7 +108,7 @@ Tùy chọn `-dump` in mã hợp ngữ đã sinh ra màn hình. Để dọn file
 
 ## Kiểm thử
 
-Kết quả hiện tại: `9/9` chương trình mẫu biên dịch và chạy đúng, khớp byte-for-byte với `tests/expected/`. Ngoài ra, 5 bài không cần dữ liệu nhập (`example1`, `2`, `5`, `6`, `7`) đã được chạy lại trên RARS 1.6 thật và cho kết quả giống hệt `tools/rvsim.py`.
+Kết quả hiện tại: `9/9` chương trình mẫu biên dịch và chạy đúng, khớp byte-for-byte với `tests/expected/`. Cả 9 file `.s` đều được **assembler thật của RARS** chấp nhận (chế độ `a`, assemble only). Ngoài ra, 5 bài không cần dữ liệu nhập (`example1`, `2`, `5`, `6`, `7`) đã được chạy lại trên RARS 1.6 thật và cho kết quả giống hệt `tools/rvsim.py`.
 
 | Bài test | Đặc tả ngắn | Đầu vào (`tests/in/`) | Kết quả mong đợi (`tests/expected/`) |
 | --- | --- | --- | --- |
@@ -129,6 +129,8 @@ python tools/run_tests.py
 python tools/run_tests.py --rars <đường-dẫn-rars.jar>
 python tools/run_tests.py --regenerate
 ```
+
+Với `--rars`, mọi file `.s` đều được assembler của RARS kiểm tra ở chế độ assemble only, và 5 bài không cần dữ liệu nhập còn được chạy thật để đối chiếu kết quả với `tools/rvsim.py`.
 
 ## Ghi chú thiết kế
 

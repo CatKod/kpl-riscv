@@ -163,6 +163,20 @@ def main():
                                  % (describe(expected), describe(output))))
                 continue
 
+            if options.rars is not None:
+                # Every generated file must at least assemble with the real
+                # RARS assembler, including the ones whose input RARS cannot
+                # read. `a` is assemble only, no simulation.
+                assembled = subprocess.run(
+                    ["java", "-jar", options.rars, "a", assembly],
+                    capture_output=True, text=True
+                )
+                complaint = (assembled.stdout + assembled.stderr)
+                if "Error" in complaint or "error" in complaint:
+                    failures.append((stem, "RARS rejected the assembly:\n"
+                                     "    " + describe(complaint.strip())))
+                    continue
+
             if options.rars is not None and stdin_path is None:
                 reference = run_rars(options.rars, assembly)
                 if reference.strip() != output.strip():

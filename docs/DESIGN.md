@@ -201,6 +201,7 @@ Do đó, `parser.c` gọi `genArrayElementAddress(arrayType)` từ `codegen.c`. 
 ## 11. Kiểm thử
 
 - Toàn bộ 9/9 chương trình mẫu đều biên dịch thành công sang hợp ngữ RV32IM và chạy ra kết quả khớp từng byte với các tệp chuẩn trong `tests/expected/`.
+- Cả 9 tệp `.s` đều được assembler của RARS 1.6 chấp nhận ở chế độ `a` (assemble only), kể cả bốn bài cần dữ liệu nhập mà RARS CLI không chạy được.
 - 5 chương trình không yêu cầu dữ liệu nhập từ bàn phím (`example1`, `example2`, `example5`, `example6`, `example7`) đã được chạy kiểm chứng trực tiếp trên RARS 1.6 thật và cho kết quả giống hệt trình mô phỏng `tools/rvsim.py`.
 - Lý do tồn tại `tools/rvsim.py`: khi chạy RARS 1.6 ở chế độ dòng lệnh (`java -jar rars.jar file.s`), lệnh hệ thống `ecall` 5 đọc `stdin` qua console riêng của RARS nên dữ liệu pipe hoặc redirect từ shell không được nhận (ngay cả chương trình thử 2 dòng cũng báo `"invalid integer input"`). Vì vậy, `tools/rvsim.py` được viết bằng Python để thông dịch đúng tập lệnh mà backend phát ra (`li`, `la`, `mv`, `addi`, `add`, `sub`, `mul`, `div`, `xor`, `xori`, `slt`, `sltu`, `sltiu`, `lw`, `sw`, `beq`, `bne`, `jal`, `j`, `jr`, `call`, `ret`, `ecall`) và báo lỗi ngay nếu gặp lệnh ngoài danh sách này để tránh tính sai âm thầm.
 
