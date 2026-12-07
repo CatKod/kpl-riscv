@@ -1,0 +1,13 @@
+# Build output of src/
+*.o
+src/kplc
+src/kplc.exe
+*.exe
+
+# Generated assembly and scratch files
+tests/out*.s
+*.s.tmp
+
+# Python
+__pycache__/
+*.pyc
