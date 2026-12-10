@@ -1,721 +1,207 @@
-.data
-.align 2
-kpl_stack:
-.space 262144
 .text
 .globl main
 main:
-  la s0, kpl_stack
-  la s1, kpl_stack
-  addi s1, s1, -4
+  mv s0, sp
+  li t6, -4044
+  add sp, sp, t6
+
+  li a7, 5
+  ecall
+  mv t0, a0
+  sw t0, -24(s0)
+
+  li a7, 5
+  ecall
+  mv t0, a0
+  sw t0, -20(s0)
+
+  li a7, 5
+  ecall
+  mv t0, a0
+  sw t0, -28(s0)
+
+  li t6, -4032
+  add t6, s0, t6
+  sw zero, 0(t6)
 .L0:
-j .L1
+  li t6, -4032
+  add t6, s0, t6
+  lw t0, 0(t6)
+  lw t1, -24(s0)
+  addi t1, t1, -1
+  bgt t0, t1, .L1
+  li t6, -4036
+  add t6, s0, t6
+  sw zero, 0(t6)
+.L2:
+  li t6, -4036
+  add t6, s0, t6
+  lw t0, 0(t6)
+  lw t1, -20(s0)
+  addi t1, t1, -1
+  bgt t0, t1, .L3
+  li t6, -4040
+  add t6, s0, t6
+  sw zero, 0(t6)
+.L4:
+  li t6, -4040
+  add t6, s0, t6
+  lw t0, 0(t6)
+  lw t1, -28(s0)
+  addi t1, t1, -1
+  bgt t0, t1, .L5
+  li t6, -4028
+  add t0, s0, t6
+  li t6, -4032
+  add t6, s0, t6
+  lw t1, 0(t6)
+  li t6, 400
+  mul t1, t1, t6
+  add t0, t0, t1
+  li t6, -4036
+  add t6, s0, t6
+  lw t1, 0(t6)
+  li t6, 40
+  mul t1, t1, t6
+  add t0, t0, t1
+  li t6, -4040
+  add t6, s0, t6
+  lw t1, 0(t6)
+  slli t1, t1, 2
+  add t0, t0, t1
+  li a7, 5
+  ecall
+  mv t1, a0
+  sw t1, 0(t0)
+
+  li t6, -4040
+  add t6, s0, t6
+  lw t0, 0(t6)
+  addi t0, t0, 1
+  li t6, -4040
+  add t6, s0, t6
+  sw t0, 0(t6)
+  j .L4
+.L5:
+
+  li t6, -4036
+  add t6, s0, t6
+  lw t0, 0(t6)
+  addi t0, t0, 1
+  li t6, -4036
+  add t6, s0, t6
+  sw t0, 0(t6)
+  j .L2
+.L3:
+
+  li t6, -4032
+  add t6, s0, t6
+  lw t0, 0(t6)
+  addi t0, t0, 1
+  li t6, -4032
+  add t6, s0, t6
+  sw t0, 0(t6)
+  j .L0
 .L1:
-li t6, 4044
-add s1, s1, t6
-addi t0, s0, 0
-addi t0, t0, 20
-addi s1, s1, 4
-sw t0, 0(s1)
-li a7, 5
-ecall
-addi s1, s1, 4
-sw a0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-addi t0, s0, 0
-addi t0, t0, 16
-addi s1, s1, 4
-sw t0, 0(s1)
-li a7, 5
-ecall
-addi s1, s1, 4
-sw a0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-addi t0, s0, 0
-addi t0, t0, 24
-addi s1, s1, 4
-sw t0, 0(s1)
-li a7, 5
-ecall
-addi s1, s1, 4
-sw a0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-addi t0, s0, 0
-li t6, 4028
-add t0, t0, t6
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 0
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-.L64:
-addi t0, s0, 0
-addi t0, t0, 20
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 1
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sub t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-slt t3, t0, t2
-xori t3, t3, 1
-sw t3, 0(t1)
-addi s1, s1, -4
-lw t0, 0(s1)
-addi s1, s1, -4
-beq t0, x0, .L348
-addi t0, s0, 0
-li t6, 4032
-add t0, t0, t6
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 0
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-.L110:
-addi t0, s0, 0
-addi t0, t0, 16
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 1
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sub t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-slt t3, t0, t2
-xori t3, t3, 1
-sw t3, 0(t1)
-addi s1, s1, -4
-lw t0, 0(s1)
-addi s1, s1, -4
-beq t0, x0, .L317
-addi t0, s0, 0
-li t6, 4036
-add t0, t0, t6
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 0
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-.L156:
-addi t0, s0, 0
-addi t0, t0, 24
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 1
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sub t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-slt t3, t0, t2
-xori t3, t3, 1
-sw t3, 0(t1)
-addi s1, s1, -4
-lw t0, 0(s1)
-addi s1, s1, -4
-beq t0, x0, .L286
-addi t0, s0, 0
-addi t0, t0, 28
-addi s1, s1, 4
-sw t0, 0(s1)
-addi t0, s0, 0
-li t6, 4028
-add t0, t0, t6
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 400
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-mul t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-add t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t0, s0, 0
-li t6, 4032
-add t0, t0, t6
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 40
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-mul t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-add t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t0, s0, 0
-li t6, 4036
-add t0, t0, t6
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 4
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-mul t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-add t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-li a7, 5
-ecall
-addi s1, s1, 4
-sw a0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 1
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-add t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-j .L156
-.L286:
-addi s1, s1, -4
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 1
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-add t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-j .L110
-.L317:
-addi s1, s1, -4
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 1
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-add t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-j .L64
-.L348:
-addi s1, s1, -4
-addi t0, s0, 0
-li t6, 4040
-add t0, t0, t6
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 0
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-addi t0, s0, 0
-li t6, 4028
-add t0, t0, t6
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 0
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-.L384:
-addi t0, s0, 0
-addi t0, t0, 20
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 1
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sub t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-slt t3, t0, t2
-xori t3, t3, 1
-sw t3, 0(t1)
-addi s1, s1, -4
-lw t0, 0(s1)
-addi s1, s1, -4
-beq t0, x0, .L684
-addi t0, s0, 0
-li t6, 4032
-add t0, t0, t6
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 0
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-.L430:
-addi t0, s0, 0
-addi t0, t0, 16
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 1
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sub t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-slt t3, t0, t2
-xori t3, t3, 1
-sw t3, 0(t1)
-addi s1, s1, -4
-lw t0, 0(s1)
-addi s1, s1, -4
-beq t0, x0, .L653
-addi t0, s0, 0
-li t6, 4036
-add t0, t0, t6
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 0
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-.L476:
-addi t0, s0, 0
-addi t0, t0, 24
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 1
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sub t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-slt t3, t0, t2
-xori t3, t3, 1
-sw t3, 0(t1)
-addi s1, s1, -4
-lw t0, 0(s1)
-addi s1, s1, -4
-beq t0, x0, .L622
-addi t0, s0, 0
-li t6, 4040
-add t0, t0, t6
-addi s1, s1, 4
-sw t0, 0(s1)
-addi t0, s0, 0
-li t6, 4040
-add t0, t0, t6
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi t0, s0, 0
-addi t0, t0, 28
-addi s1, s1, 4
-sw t0, 0(s1)
-addi t0, s0, 0
-li t6, 4028
-add t0, t0, t6
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 400
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-mul t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-add t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t0, s0, 0
-li t6, 4032
-add t0, t0, t6
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 40
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-mul t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-add t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t0, s0, 0
-li t6, 4036
-add t0, t0, t6
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 4
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-mul t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-add t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-add t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 1
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-add t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-j .L476
-.L622:
-addi s1, s1, -4
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 1
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-add t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-j .L430
-.L653:
-addi s1, s1, -4
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-addi s1, s1, 4
-li t0, 1
-sw t0, 0(s1)
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-add t0, t2, t0
-sw t0, 0(t1)
-addi s1, s1, -4
-addi t1, s1, -4
-lw t0, 0(s1)
-lw t2, 0(t1)
-sw t0, 0(t2)
-addi s1, s1, -8
-lw t0, 0(s1)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw t0, 0(s1)
-lw t0, 0(t0)
-sw t0, 0(s1)
-j .L384
-.L684:
-addi s1, s1, -4
-addi t0, s0, 0
-li t6, 4040
-add t0, t0, t6
-lw t0, 0(t0)
-addi s1, s1, 4
-sw t0, 0(s1)
-lw a0, 0(s1)
-li a7, 1
-ecall
-addi s1, s1, -4
-li a7, 10
-ecall
+
+  li t6, -4044
+  add t6, s0, t6
+  sw zero, 0(t6)
+
+  li t6, -4032
+  add t6, s0, t6
+  sw zero, 0(t6)
+.L6:
+  li t6, -4032
+  add t6, s0, t6
+  lw t0, 0(t6)
+  lw t1, -24(s0)
+  addi t1, t1, -1
+  bgt t0, t1, .L7
+  li t6, -4036
+  add t6, s0, t6
+  sw zero, 0(t6)
+.L8:
+  li t6, -4036
+  add t6, s0, t6
+  lw t0, 0(t6)
+  lw t1, -20(s0)
+  addi t1, t1, -1
+  bgt t0, t1, .L9
+  li t6, -4040
+  add t6, s0, t6
+  sw zero, 0(t6)
+.L10:
+  li t6, -4040
+  add t6, s0, t6
+  lw t0, 0(t6)
+  lw t1, -28(s0)
+  addi t1, t1, -1
+  bgt t0, t1, .L11
+  li t6, -4044
+  add t6, s0, t6
+  lw t0, 0(t6)
+  li t6, -4028
+  add t1, s0, t6
+  li t6, -4032
+  add t6, s0, t6
+  lw t2, 0(t6)
+  li t6, 400
+  mul t2, t2, t6
+  add t1, t1, t2
+  li t6, -4036
+  add t6, s0, t6
+  lw t2, 0(t6)
+  li t6, 40
+  mul t2, t2, t6
+  add t1, t1, t2
+  li t6, -4040
+  add t6, s0, t6
+  lw t2, 0(t6)
+  slli t2, t2, 2
+  add t1, t1, t2
+  lw t1, 0(t1)
+  add t0, t0, t1
+  li t6, -4044
+  add t6, s0, t6
+  sw t0, 0(t6)
+
+  li t6, -4040
+  add t6, s0, t6
+  lw t0, 0(t6)
+  addi t0, t0, 1
+  li t6, -4040
+  add t6, s0, t6
+  sw t0, 0(t6)
+  j .L10
+.L11:
+
+  li t6, -4036
+  add t6, s0, t6
+  lw t0, 0(t6)
+  addi t0, t0, 1
+  li t6, -4036
+  add t6, s0, t6
+  sw t0, 0(t6)
+  j .L8
+.L9:
+
+  li t6, -4032
+  add t6, s0, t6
+  lw t0, 0(t6)
+  addi t0, t0, 1
+  li t6, -4032
+  add t6, s0, t6
+  sw t0, 0(t6)
+  j .L6
+.L7:
+
+  li t6, -4044
+  add t6, s0, t6
+  lw t0, 0(t6)
+  mv a0, t0
+  li a7, 1
+  ecall
+
+  li a7, 10
+  ecall

@@ -136,9 +136,8 @@ struct Scope_ {
   Object *owner;
   struct Scope_ *outer;
   int frameSize;
-  int tempBase;
-  int tempSlots;
-  int tempMaxN;
+  int tempTop;
+  int tempMax;
 };
 
 typedef struct Scope_ Scope;
@@ -181,8 +180,8 @@ void enterBlock(Scope* scope);
 void exitBlock(void);
 void declareObject(Object* obj);
 
-void ensureTempPool(int n);
-int tempAddrSlot(int i);
-int tempValSlot(int i);
+int allocFrameTemp(void);
+int saveTempTop(void);
+void restoreTempTop(int saved);
 
 #endif

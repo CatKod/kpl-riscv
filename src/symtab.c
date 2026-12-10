@@ -128,27 +128,26 @@ Scope* createScope(Object* owner) {
   scope->owner = owner;
   scope->outer = NULL;
   scope->frameSize = RESERVED_WORDS;
-  scope->tempBase = RESERVED_WORDS;
-  scope->tempSlots = 0;
-  scope->tempMaxN = 0;
+  scope->tempTop = 0;
+  scope->tempMax = 0;
   return scope;
 }
 
-void ensureTempPool(int n) {
+int allocFrameTemp(void) {
   Scope* scope = symtab->currentScope;
-  scope->tempBase = scope->frameSize;
-  scope->tempSlots = n;
-  if (2 * n > scope->tempMaxN) scope->tempMaxN = 2 * n;
+  int wordIdx = scope->frameSize + scope->tempTop;
+  scope->tempTop++;
+  if (scope->tempTop > scope->tempMax)
+    scope->tempMax = scope->tempTop;
+  return -(wordIdx + 1) * 4;
 }
 
-int tempAddrSlot(int i) {
-  Scope* scope = symtab->currentScope;
-  return scope->tempBase + i;
+int saveTempTop(void) {
+  return symtab->currentScope->tempTop;
 }
 
-int tempValSlot(int i) {
-  Scope* scope = symtab->currentScope;
-  return scope->tempBase + scope->tempSlots + i;
+void restoreTempTop(int saved) {
+  symtab->currentScope->tempTop = saved;
 }
 
 Object* createProgramObject(char *programName) {

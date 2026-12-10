@@ -175,6 +175,7 @@ class Machine:
     def __init__(self, assembler, stdin_text="", max_steps=20_000_000):
         self.asm = assembler
         self.reg = [0] * 32
+        self.reg[REG_NAMES["sp"]] = DATA_BASE + DATA_SIZE - 16
         self.pc = assembler.labels.get("main", 0)
         self.stdin_text = stdin_text
         self.stdin_pos = 0
@@ -274,6 +275,12 @@ class Machine:
             self.write(ops[0], self.read(ops[1]) + self.read(ops[2]))
         elif mnemonic == "sub":
             self.write(ops[0], self.read(ops[1]) - self.read(ops[2]))
+        elif mnemonic == "neg":
+            self.write(ops[0], -self.signed(self.read(ops[1])))
+        elif mnemonic == "slli":
+            self.write(ops[0], self.read(ops[1]) << (self.resolve(ops[2]) & 0x1F))
+        elif mnemonic == "nop":
+            pass
         elif mnemonic == "mul":
             self.write(ops[0], self.read(ops[1]) * self.read(ops[2]))
         elif mnemonic == "div":
@@ -301,6 +308,18 @@ class Machine:
                 self.pc = self.asm.labels[ops[2]]
         elif mnemonic == "bne":
             if self.read(ops[0]) != self.read(ops[1]):
+                self.pc = self.asm.labels[ops[2]]
+        elif mnemonic == "blt":
+            if self.signed(self.read(ops[0])) < self.signed(self.read(ops[1])):
+                self.pc = self.asm.labels[ops[2]]
+        elif mnemonic == "bge":
+            if self.signed(self.read(ops[0])) >= self.signed(self.read(ops[1])):
+                self.pc = self.asm.labels[ops[2]]
+        elif mnemonic == "ble":
+            if self.signed(self.read(ops[0])) <= self.signed(self.read(ops[1])):
+                self.pc = self.asm.labels[ops[2]]
+        elif mnemonic == "bgt":
+            if self.signed(self.read(ops[0])) > self.signed(self.read(ops[1])):
                 self.pc = self.asm.labels[ops[2]]
         elif mnemonic == "jal":
             self.write(ops[0], self.pc)

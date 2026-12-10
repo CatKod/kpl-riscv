@@ -1,113 +1,98 @@
 ﻿/*
- * codegen.h -- code generation for the KPL compiler, RISC-V (RV32IM) backend.
+ * codegen.h -- Direct KPL -> RISC-V (RV32IM) register-based code generator.
  *
- * The parser calls exactly the same set of functions as the original stack
- * machine backend, so parser.c, scanner.c, symtab.c and semantics.c are
- * reused unchanged. Only the bodies of these functions differ: instead of
- * appending a stack machine instruction, they append RISC-V instructions.
- *
- * Word based offsets of the stack machine (local offsets, frame sizes, return
- * value offset) are multiplied by 4 here, because RISC-V addresses bytes.
+ * Compiles KPL expressions, statements, control flow, arrays, nested scopes,
+ * multi-variable assignments, and the sum operator directly to RISC-V
+ * instructions using hardware sp/s0/ra/a0-a7/t0-t6 registers.
  */
 
 #ifndef __CODEGEN_H__
 #define __CODEGEN_H__
 
 #include "symtab.h"
-#include "instructions.h"
+#include "token.h"
 #include "riscv.h"
 
 #define RESERVED_WORDS 4
-
-/* Byte size of one stack machine word. */
 #define WORD_SIZE 4
 
-#define PROCEDURE_PARAM_COUNT(proc) (proc->procAttrs->paramCount)
-#define PROCEDURE_SCOPE(proc) (proc->procAttrs->scope)
-#define PROCEDURE_FRAME_SIZE(proc) (proc->procAttrs->scope->frameSize)
+typedef enum {
+  VAL_REG,      /* value in temporary register t0..t4 (reg = 0..4) */
+  VAL_IMM,      /* compile-time integer/char constant (imm) */
+  VAL_SPILL     /* value spilled in current frame at spillOffset(s0) */
+} ValKind;
 
-#define FUNCTION_PARAM_COUNT(func) (func->funcAttrs->paramCount)
-#define FUNCTION_SCOPE(func) (func->funcAttrs->scope)
-#define FUNCTION_FRAME_SIZE(func) (func->funcAttrs->scope->frameSize)
+typedef struct {
+  ValKind kind;
+  int reg;
+  int imm;
+  int spillOffset;
+} Val;
 
-#define PROGRAM_SCOPE(prog) (prog->progAttrs->scope)
-#define PROGRAM_FRAME_SIZE(prog) (prog->progAttrs->scope->frameSize)
+typedef enum {
+  LVAL_LOCAL,       /* scalar local/value-param/func-RV at (level, byteOffset) */
+  LVAL_REF_PARAM,   /* VAR parameter at (level, byteOffset) holding address */
+  LVAL_ADDR         /* computed address in `addr` (e.g., array element) */
+} LValueKind;
 
-#define VARIABLE_OFFSET(var) (var->varAttrs->localOffset)
-#define VARIABLE_SCOPE(var) (var->varAttrs->scope)
+typedef struct {
+  LValueKind kind;
+  int level;
+  int byteOffset;
+  Val addr;
+} LValue;
 
-#define PARAMETER_OFFSET(param) (param->paramAttrs->localOffset)
-#define PARAMETER_SCOPE(param) (param->paramAttrs->scope)
+typedef struct {
+  int lineIdx;
+  int twoLines;
+  int isProgram;
+} FramePatch;
 
-#define RETURN_VALUE_OFFSET 0
-#define DYNAMIC_LINK_OFFSET 1
-#define RETURN_ADDRESS_OFFSET 2
-#define STATIC_LINK_OFFSET 3
+/* Register and value management */
+void regReset(void);
+int  regFreeCount(void);
+Val  valImm(int imm);
+Val  valEnsureReg(Val v);
+Val  valSpill(Val v);
+void valFree(Val v);
 
+/* Scope and frame helpers */
 int computeNestedLevel(Scope* scope);
+FramePatch genBlockPrologue(Object* owner, int entryLabel);
+void genBlockEpilogue(Object* owner, FramePatch patch);
+void genProgramExit(FramePatch patch);
 
-void genVariableAddress(Object* var);
-void genVariableValue(Object* var);
+/* LValue & memory access */
+LValue genLValueBase(Object* var);
+Val    genLValueAddr(LValue lv);
+Val    genIndexStep(Val addr, Val idx, Type* arrayType);
+Val    genLoadLValue(LValue lv);
+void   genStoreLValue(LValue lv, Val val);
+LValue lvalueSpillAddr(LValue lv);
 
-void genParameterAddress(Object* param);
-void genParameterValue(Object* param);
+/* Arithmetic */
+Val genAdd(Val lhs, Val rhs);
+Val genSub(Val lhs, Val rhs);
+Val genMul(Val lhs, Val rhs);
+Val genDiv(Val lhs, Val rhs);
+Val genNeg(Val v);
 
-void genReturnValueAddress(Object* func);
+/* Control flow */
+void genBranchIfFalse(TokenType op, Val left, Val right, int falseLabel);
+void genJump(int targetLabel);
 
-void genArrayElementAddress(Type* arrayType);
-void genArrayElementValue(Type* arrayType);
+/* Calls & predefined I/O */
+int  isPredefinedProcedure(Object* proc);
+int  isPredefinedFunction(Object* func);
+void genPredefinedProcCall(Object* proc, Val args[], int argCount);
+Val  genPredefinedFuncCall(Object* func);
+void genProcCall(Object* proc, Val args[], int argCount);
+Val  genFuncCall(Object* func, Val args[], int argCount);
 
-void genPredefinedProcedureCall(Object* proc);
-void genProcedureCall(Object* proc);
-
-void genPredefinedFunctionCall(Object* func);
-void genFunctionCall(Object* func);
-
-void genLA(int level, int offset);
-void genLV(int level, int offset);
-void genLC(WORD constant);
-void genLI(void);
-void genINT(int delta);
-int genBlockINT(int locals);
-void updateBlockINT(int inst, int locals);
-void genDCT(int delta);
-RvJump* genJ(CodeAddress label);
-RvJump* genFJ(CodeAddress label);
-void genHL(void);
-void genST(void);
-void genCALL(int level, CodeAddress label);
-void genEP(void);
-void genEF(void);
-void genRC(void);
-void genRI(void);
-void genWRC(void);
-void genWRI(void);
-void genWLN(void);
-void genAD(void);
-void genSB(void);
-void genML(void);
-void genDV(void);
-void genNEG(void);
-void genCV(void);
-void genEQ(void);
-void genNE(void);
-void genGT(void);
-void genGE(void);
-void genLT(void);
-void genLE(void);
-
-void updateJ(RvJump* jmp, CodeAddress label);
-void updateFJ(RvJump* jmp, CodeAddress label);
-
-CodeAddress getCurrentCodeAddress(void);
-int isPredefinedProcedure(Object* proc);
-int isPredefinedFunction(Object* func);
-
+/* Code buffer lifecycle */
 void initCodeBuffer(void);
 void printCodeBuffer(void);
 void cleanCodeBuffer(void);
-
-int serialize(char* fileName);
+int  serialize(char* fileName);
 
 #endif
-

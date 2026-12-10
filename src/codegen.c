@@ -1,100 +1,207 @@
 ﻿/*
- * codegen.c -- RISC-V (RV32IM) backend for the KPL compiler.
+ * codegen.c -- Direct KPL -> RISC-V (RV32IM) register-based code generator.
  *
- * ---------------------------------------------------------------------------
- * How the stack machine maps onto RISC-V
- * ---------------------------------------------------------------------------
- * The original backend emits instructions for a stack machine with:
+ * Register conventions:
+ *   zero (x0)   : constant 0
+ *   ra   (x1)   : return address
+ *   sp   (x2)   : hardware stack pointer (grows downward)
+ *   s0   (x8)   : frame pointer (fp), points to top of current frame (old sp)
+ *   a0..a7      : call arguments; a0 = return value / ecall arg; a7 = ecall id
+ *   t0..t4      : general expression temporary registers (pool of 5)
+ *   t5          : static link passed on call; secondary scratch for large offsets
+ *   t6          : internal scratch for static link walks & large immediates
  *
- *   s[]  a word indexed stack
- *   b    base of the current activation record
- *   t    index of the top of the stack
- *
- * Here the same three pieces of live state are kept in RISC-V:
- *
- *   s0   holds b, expressed as a BYTE address (b * 4)
- *   s1   holds the top of the stack, as a BYTE address of s[t]
- *   the stack itself lives in the .data region labelled kpl_stack
- *
- * So the stack machine index i is the RISC-V address kpl_stack + i*4.
- *
- * An activation record occupies four header words, exactly as in the lab
- * documentation:
- *
- *   +0  return value   (functions only)
- *   +1  dynamic link   (saved caller frame base)
- *   +2  return address
- *   +3  static link    (frame base of the scope where the callee was declared)
- *   +4  first local or parameter
- *
- * The static link is what makes base(p) work: base(0) is s0, and base(p+1) is
- * the frame base stored at offset +3 of base(p).
- *
- * ---------------------------------------------------------------------------
- * Why the stack is kept in .data and not on the hardware stack
- * ---------------------------------------------------------------------------
- * The parser is not allowed to change, and the parser drives the sequence of
- * stack operations. The stack machine has a single flat stack with a frame
- * base and a top pointer, and the operand stack of an expression lives in the
- * same memory as the frames. Reproducing that layout in .data lets every
- * stack machine operation become a direct, mechanical translation, and the
- * emitted code keeps the same shape as the original backend, which makes the
- * two backends easy to compare when a test fails.
+ * Activation record (negative byte offsets from s0):
+ *   -4(s0)      : saved ra
+ *   -8(s0)      : saved s0 (dynamic link)
+ *   -12(s0)     : static link (enclosing lexical scope's s0)
+ *   -16(s0)     : function return value (RV), initialized to 0 on entry
+ *   -20(s0)..   : parameters, local variables, temporary spill slots
  */
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
-#include "reader.h"
 #include "codegen.h"
 #include "riscv.h"
+#include "reader.h"
+
+#define ECALL_PRINT_INT   1
+#define ECALL_READ_INT    5
+#define ECALL_EXIT       10
+#define ECALL_PRINT_CHAR 11
+#define ECALL_READ_CHAR  12
+
+#define NUM_TEMP_REGS 5
+static const char* TEMP_REG_NAMES[NUM_TEMP_REGS] = {
+  "t0", "t1", "t2", "t3", "t4"
+};
+static int regUsed[NUM_TEMP_REGS];
 
 extern SymTab* symtab;
-
 extern Object* readiFunction;
 extern Object* readcFunction;
 extern Object* writeiProcedure;
 extern Object* writecProcedure;
 extern Object* writelnProcedure;
 
-/* Environment call numbers of RARS. */
-#define ECALL_PRINT_INT   1
-#define ECALL_PRINT_CHAR  11
-#define ECALL_READ_INT    5
-#define ECALL_READ_CHAR   12
-#define ECALL_EXIT        10
-
 /* ------------------------------------------------------------------------ */
-/* Helpers                                                                   */
+/* Low-level instruction emission helpers                                   */
 /* ------------------------------------------------------------------------ */
 
-/* Byte address of stack word `index`. */
-static int wordOffset(int index) {
-  return index * WORD_SIZE;
+static int fitsImm12(int imm) {
+  return imm >= -2048 && imm <= 2047;
 }
 
-/* Copy the stack top address into t0. Kept as a named helper because the
- * stack machine speaks in terms of "the top of the stack"; the generated
- * code uses s1 directly, so nothing is emitted here. */
-static void loadTopAddress(void) {
-}
-
-/* rd := rs + imm, for any 32 bit imm.
- *
- * addi only takes a 12 bit signed immediate, but a frame of a large array
- * can be thousands of bytes deep, so anything outside the range is built
- * with li and added. */
-static void emitAddImmediate(const char *rd, const char *rs, int imm) {
-  if (imm >= -2048 && imm <= 2047) {
-    rvEmit("addi %s, %s, %d", rd, rs, imm);
+static void emitAddImm(const char* rd, const char* rs, int imm) {
+  if (imm == 0) {
+    if (strcmp(rd, rs) != 0)
+      rvEmit("  mv %s, %s", rd, rs);
+  } else if (fitsImm12(imm)) {
+    rvEmit("  addi %s, %s, %d", rd, rs, imm);
   } else {
-    rvEmit("li t6, %d", imm);
-    rvEmit("add %s, %s, t6", rd, rs);
+    const char* scratch = (strcmp(rs, "t6") == 0) ? "t5" : "t6";
+    rvEmit("  li %s, %d", scratch, imm);
+    rvEmit("  add %s, %s, %s", rd, rs, scratch);
+  }
+}
+
+static void emitLoadOffset(const char* rd, const char* base, int byteOffset) {
+  if (fitsImm12(byteOffset)) {
+    rvEmit("  lw %s, %d(%s)", rd, byteOffset, base);
+  } else {
+    const char* scratch = (strcmp(base, "t6") == 0) ? "t5" : "t6";
+    rvEmit("  li %s, %d", scratch, byteOffset);
+    rvEmit("  add %s, %s, %s", scratch, base, scratch);
+    rvEmit("  lw %s, 0(%s)", rd, scratch);
+  }
+}
+
+static void emitStoreOffset(const char* rs, const char* base, int byteOffset) {
+  if (fitsImm12(byteOffset)) {
+    rvEmit("  sw %s, %d(%s)", rs, byteOffset, base);
+  } else {
+    const char* scratch = (strcmp(base, "t6") == 0) ? "t5" : "t6";
+    rvEmit("  li %s, %d", scratch, byteOffset);
+    rvEmit("  add %s, %s, %s", scratch, base, scratch);
+    rvEmit("  sw %s, 0(%s)", rs, scratch);
+  }
+}
+
+/* Return the register holding the frame pointer `level` scopes out.
+ * Level 0 returns "s0" directly with zero instructions.
+ * Level > 0 walks static links into "t6". */
+static const char* emitStaticBase(int level) {
+  int i;
+  if (level == 0) return "s0";
+  rvEmit("  lw t6, -12(s0)");
+  for (i = 1; i < level; i++) {
+    rvEmit("  lw t6, -12(t6)");
+  }
+  return "t6";
+}
+
+/* ------------------------------------------------------------------------ */
+/* Register and Val management                                              */
+/* ------------------------------------------------------------------------ */
+
+void regReset(void) {
+  int i;
+  for (i = 0; i < NUM_TEMP_REGS; i++)
+    regUsed[i] = 0;
+}
+
+int regFreeCount(void) {
+  int i, count = 0;
+  for (i = 0; i < NUM_TEMP_REGS; i++)
+    if (!regUsed[i]) count++;
+  return count;
+}
+
+static int regAlloc(void) {
+  int i;
+  for (i = 0; i < NUM_TEMP_REGS; i++) {
+    if (!regUsed[i]) {
+      regUsed[i] = 1;
+      return i;
+    }
+  }
+  fprintf(stderr, "codegen: internal error -- out of temp registers\n");
+  exit(1);
+}
+
+static void regFree(int r) {
+  if (r >= 0 && r < NUM_TEMP_REGS)
+    regUsed[r] = 0;
+}
+
+static const char* regName(int r) {
+  return TEMP_REG_NAMES[r];
+}
+
+Val valImm(int imm) {
+  Val v;
+  v.kind = VAL_IMM;
+  v.reg = -1;
+  v.imm = imm;
+  v.spillOffset = 0;
+  return v;
+}
+
+static Val valReg(int r) {
+  Val v;
+  v.kind = VAL_REG;
+  v.reg = r;
+  v.imm = 0;
+  v.spillOffset = 0;
+  return v;
+}
+
+Val valEnsureReg(Val v) {
+  int r;
+  if (v.kind == VAL_REG) return v;
+  r = regAlloc();
+  if (v.kind == VAL_IMM) {
+    rvEmit("  li %s, %d", regName(r), v.imm);
+  } else { /* VAL_SPILL */
+    emitLoadOffset(regName(r), "s0", v.spillOffset);
+  }
+  return valReg(r);
+}
+
+Val valSpill(Val v) {
+  Val s;
+  if (v.kind != VAL_REG) return v;
+  s.kind = VAL_SPILL;
+  s.reg = -1;
+  s.imm = 0;
+  s.spillOffset = allocFrameTemp();
+  emitStoreOffset(regName(v.reg), "s0", s.spillOffset);
+  regFree(v.reg);
+  return s;
+}
+
+void valFree(Val v) {
+  if (v.kind == VAL_REG)
+    regFree(v.reg);
+}
+
+/* Materialize `v` into a named target register (e.g. "a0") and free `v`. */
+static void emitMoveValTo(const char* dstReg, Val v) {
+  if (v.kind == VAL_IMM) {
+    rvEmit("  li %s, %d", dstReg, v.imm);
+  } else if (v.kind == VAL_REG) {
+    if (strcmp(dstReg, regName(v.reg)) != 0)
+      rvEmit("  mv %s, %s", dstReg, regName(v.reg));
+    regFree(v.reg);
+  } else { /* VAL_SPILL */
+    emitLoadOffset(dstReg, "s0", v.spillOffset);
   }
 }
 
 /* ------------------------------------------------------------------------ */
-/* Nested level and frame access                                            */
+/* Scope and block prologue / epilogue                                      */
 /* ------------------------------------------------------------------------ */
 
 int computeNestedLevel(Scope* scope) {
@@ -102,447 +209,585 @@ int computeNestedLevel(Scope* scope) {
   Scope* tmp = symtab->currentScope;
   while (tmp != scope) {
     tmp = tmp->outer;
-    level ++;
+    level++;
   }
   return level;
 }
 
-/* Load into t0 the frame base of the scope `level` levels out from the
- * current frame. base(0) is s0; base(p+1) is the static link of base(p).
- */
-static void genBaseOfLevel(int level) {
-  int i;
+FramePatch genBlockPrologue(Object* owner, int entryLabel) {
+  FramePatch patch;
+  Scope* scope = symtab->currentScope;
+  int localsBytes;
+  ObjectNode* paramNode = NULL;
 
-  rvEmit("addi t0, %s, 0", RV_FRAME_BASE);
-  for (i = 0; i < level; i++) {
-    rvEmit("lw t0, %d(t0)", wordOffset(STATIC_LINK_OFFSET));
+  regReset();
+
+  if (owner->kind == OBJ_PROGRAM) {
+    patch.isProgram = 1;
+    localsBytes = scope->frameSize * WORD_SIZE;
+
+    rvEmit("  mv s0, sp");
+    patch.lineIdx = rvHere();
+    if (localsBytes <= 1536) {
+      patch.twoLines = 0;
+      rvEmit("");
+    } else {
+      patch.twoLines = 1;
+      rvEmit("");
+      rvEmit("");
+    }
+    rvEmitBlank();
+    return patch;
   }
-}
 
-/* Push the address of a local at nesting level `level`, offset `offset`. */
-void genLA(int level, int offset) {
-  genBaseOfLevel(level);
-  emitAddImmediate("t0", "t0", wordOffset(offset));
-  rvEmit("addi %s, %s, %d", RV_STACK_TOP, RV_STACK_TOP, WORD_SIZE);
-  rvEmit("sw t0, 0(%s)", RV_STACK_TOP);
-}
+  /* Function or Procedure */
+  patch.isProgram = 0;
+  localsBytes = (scope->frameSize - RESERVED_WORDS) * WORD_SIZE;
 
-/* Push the value of a local at nesting level `level`, offset `offset`. */
-void genLV(int level, int offset) {
-  genBaseOfLevel(level);
-  emitAddImmediate("t0", "t0", wordOffset(offset));
-  rvEmit("lw t0, 0(t0)");
-  rvEmit("addi %s, %s, %d", RV_STACK_TOP, RV_STACK_TOP, WORD_SIZE);
-  rvEmit("sw t0, 0(%s)", RV_STACK_TOP);
-}
-
-/* Push a constant. */
-void genLC(WORD constant) {
-  rvEmit("addi %s, %s, %d", RV_STACK_TOP, RV_STACK_TOP, WORD_SIZE);
-  rvEmit("li t0, %d", constant);
-  rvEmit("sw t0, 0(%s)", RV_STACK_TOP);
-}
-
-/* s[t] := s[s[t]] */
-void genLI(void) {
-  loadTopAddress();
-  rvEmit("lw t0, 0(%s)", RV_STACK_TOP);
-  rvEmit("lw t0, 0(t0)");
-  rvEmit("sw t0, 0(%s)", RV_STACK_TOP);
-}
-
-/* t := t + q */
-void genINT(int delta) {
-  emitAddImmediate(RV_STACK_TOP, RV_STACK_TOP, wordOffset(delta));
-}
-
-/* Block INT: reserve a patchable li+add pair so tempMaxN can be added later. */
-int genBlockINT(int locals) {
-  int lineIdx = rvHere();
-  rvEmit("li t6, %d", wordOffset(locals));
-  rvEmit("add %s, %s, t6", RV_STACK_TOP, RV_STACK_TOP);
-  return lineIdx;
-}
-
-void updateBlockINT(int inst, int locals) {
-  int total = locals + symtab->currentScope->tempMaxN;
-  rvPatchLine(inst, "li t6, %d", wordOffset(total));
-}
-
-/* t := t - q */
-void genDCT(int delta) {
-  emitAddImmediate(RV_STACK_TOP, RV_STACK_TOP, -wordOffset(delta));
-}
-
-/* ------------------------------------------------------------------------ */
-/* Arithmetic                                                                */
-/* ------------------------------------------------------------------------ */
-
-/* s[t] := s[t-1] op s[t]; t := t-1 */
-static void genBinary(const char *mnemonic) {
-  loadTopAddress();
-  rvEmit("addi t1, %s, %d", RV_STACK_TOP, -WORD_SIZE);
-  rvEmit("lw t0, 0(%s)", RV_STACK_TOP);   /* right operand, s[t]   */
-  rvEmit("lw t2, 0(t1)");                 /* left operand,  s[t-1] */
-  rvEmit("%s t0, t2, t0", mnemonic);
-  rvEmit("sw t0, 0(t1)");
-  rvEmit("addi %s, %s, %d", RV_STACK_TOP, RV_STACK_TOP, -WORD_SIZE);
-}
-
-void genAD(void) { genBinary("add"); }
-void genSB(void) { genBinary("sub"); }
-void genML(void) { genBinary("mul"); }
-void genDV(void) { genBinary("div"); }
-
-/* s[t] := -s[t] */
-void genNEG(void) {
-  loadTopAddress();
-  rvEmit("lw t0, 0(%s)", RV_STACK_TOP);
-  rvEmit("sub t0, x0, t0");
-  rvEmit("sw t0, 0(%s)", RV_STACK_TOP);
-}
-
-/* s[t+1] := s[t]; t := t+1 */
-void genCV(void) {
-  loadTopAddress();
-  rvEmit("lw t0, 0(%s)", RV_STACK_TOP);
-  rvEmit("addi %s, %s, %d", RV_STACK_TOP, RV_STACK_TOP, WORD_SIZE);
-  rvEmit("sw t0, 0(%s)", RV_STACK_TOP);
-}
-
-/* ------------------------------------------------------------------------ */
-/* Comparison                                                                */
-/* ------------------------------------------------------------------------ */
-
-/* s[t] := (s[t-1] op s[t]) ? 1 : 0, then t := t-1.
- *
- * s[t-1] is the left operand and s[t] is the right operand.
- * RISC-V only provides "set less than", so every ordering relation is
- * expressed through it:
- *
- *   LT   left  <  right        slt   t3, left, right
- *   GT   left  >  right    ==  right <  left        slt t3, right, left
- *   LE   left  <= right    ==  !(right < left)      slt + xori 1
- *   GE   left  >= right    ==  !(left < right)      slt + xori 1
- *
- * `swap` exchanges the operands for GT, `negate` complements the result.
- */
-static void genCompare(int swap, int negate) {
-  rvEmit("addi t1, %s, %d", RV_STACK_TOP, -WORD_SIZE);
-  rvEmit("lw t0, 0(%s)", RV_STACK_TOP);   /* t0 = right operand, s[t]   */
-  rvEmit("lw t2, 0(t1)");                 /* t2 = left operand,  s[t-1] */
-  if (swap) {
-    rvEmit("slt t3, t0, t2");             /* right < left               */
+  rvPlaceLabel(entryLabel);
+  rvEmit("  addi sp, sp, -16");
+  rvEmit("  sw ra, 12(sp)");
+  rvEmit("  sw s0, 8(sp)");
+  rvEmit("  addi s0, sp, 16");
+  rvEmit("  sw t5, -12(s0)");
+  if (owner->kind == OBJ_FUNCTION) {
+    rvEmit("  sw zero, -16(s0)");
+    paramNode = owner->funcAttrs->paramList;
   } else {
-    rvEmit("slt t3, t2, t0");             /* left  < right              */
+    paramNode = owner->procAttrs->paramList;
   }
-  if (negate) rvEmit("xori t3, t3, 1");
-  rvEmit("sw t3, 0(t1)");
-  rvEmit("addi %s, %s, %d", RV_STACK_TOP, RV_STACK_TOP, -WORD_SIZE);
-}
 
-/* EQ and NE are not an ordering relation, so they use xor plus a zero test.
- * sltiu rd, rs, 1 is "seqz"; sltu rd, x0, rs is "snez". Both are real base
- * instructions, so this stays RV32I without relying on an assembler macro.
- */
-static void genEquality(int negate) {
-  rvEmit("addi t1, %s, %d", RV_STACK_TOP, -WORD_SIZE);
-  rvEmit("lw t0, 0(%s)", RV_STACK_TOP);
-  rvEmit("lw t2, 0(t1)");
-  rvEmit("xor t3, t2, t0");
-  if (negate) {
-    rvEmit("sltu t3, x0, t3");            /* t3 = (left != right) */
+  patch.lineIdx = rvHere();
+  if (localsBytes <= 1536) {
+    patch.twoLines = 0;
+    rvEmit("");
   } else {
-    rvEmit("sltiu t3, t3, 1");            /* t3 = (left == right) */
+    patch.twoLines = 1;
+    rvEmit("");
+    rvEmit("");
   }
-  rvEmit("sw t3, 0(t1)");
-  rvEmit("addi %s, %s, %d", RV_STACK_TOP, RV_STACK_TOP, -WORD_SIZE);
+
+  /* Store incoming arguments from a0..a7 (or caller stack for arg >= 8)
+   * into their parameter slots in the frame. */
+  while (paramNode != NULL) {
+    Object* param = paramNode->object;
+    int idx = param->paramAttrs->localOffset - RESERVED_WORDS;
+    int byteOff = -(param->paramAttrs->localOffset + 1) * WORD_SIZE;
+    if (idx >= 0 && idx < 8) {
+      char aReg[16];
+      snprintf(aReg, sizeof(aReg), "a%d", idx);
+      emitStoreOffset(aReg, "s0", byteOff);
+    } else {
+      int callerOff = (idx - 8) * WORD_SIZE;
+      emitLoadOffset("t6", "s0", callerOff);
+      emitStoreOffset("t6", "s0", byteOff);
+    }
+    paramNode = paramNode->next;
+  }
+
+  return patch;
 }
 
-void genEQ(void) { genEquality(0); }
-void genNE(void) { genEquality(1); }
-void genGT(void) { genCompare(1, 0); }   /* right < left  => left >  right */
-void genGE(void) { genCompare(0, 1); }   /* !(left < right) => left >= right */
-void genLT(void) { genCompare(0, 0); }   /* left < right                   */
-void genLE(void) { genCompare(1, 1); }   /* !(right < left) => left <= right */
-
-/* ------------------------------------------------------------------------ */
-/* Jumps                                                                    */
-/* ------------------------------------------------------------------------ */
-
-/* Unconditional jump to a logical address.
- *
- * The parser uses two forms: genJ(DC_VALUE) and then updateJ once the target
- * is known, and genJ(label) where the label is already known (the backward
- * jump at the bottom of a loop). Both are served by the same function: the
- * jump is patched right away, and a later updateJ simply patches it again.
- */
-RvJump* genJ(CodeAddress label) {
-  RvJump *inst = rvEmitJump("j {L}");
-  rvPatch(inst, label);
-  return inst;
+static void patchFrameAlloc(FramePatch patch, int bytes) {
+  if (bytes <= 0) {
+    rvPatchLine(patch.lineIdx, "");
+    if (patch.twoLines)
+      rvPatchLine(patch.lineIdx + 1, "");
+    return;
+  }
+  if (!patch.twoLines && fitsImm12(-bytes)) {
+    rvPatchLine(patch.lineIdx, "  addi sp, sp, %d", -bytes);
+  } else if (patch.twoLines) {
+    rvPatchLine(patch.lineIdx, "  li t6, %d", -bytes);
+    rvPatchLine(patch.lineIdx + 1, "  add sp, sp, t6");
+  } else {
+    /* Fallback: should not happen with 512B headroom, but guard safely */
+    fprintf(stderr, "codegen: frame temp overflow (%d bytes)\n", bytes);
+    exit(1);
+  }
 }
 
-/* Jump if the value on top of the stack is false, and pop it. */
-RvJump* genFJ(CodeAddress label) {
-  RvJump *inst;
+void genBlockEpilogue(Object* owner, FramePatch patch) {
+  Scope* scope = symtab->currentScope;
+  int extraBytes = (scope->frameSize + scope->tempMax - RESERVED_WORDS) * WORD_SIZE;
+  patchFrameAlloc(patch, extraBytes);
 
-  loadTopAddress();
-  rvEmit("lw t0, 0(%s)", RV_STACK_TOP);
-  rvEmit("addi %s, %s, %d", RV_STACK_TOP, RV_STACK_TOP, -WORD_SIZE);
-  inst = rvEmitJump("beq t0, x0, {L}");
-  rvPatch(inst, label);
-  return inst;
+  if (owner->kind == OBJ_FUNCTION) {
+    rvEmit("  lw a0, -16(s0)");
+  }
+  rvEmit("  lw ra, -4(s0)");
+  rvEmit("  mv t6, s0");
+  rvEmit("  lw s0, -8(s0)");
+  rvEmit("  mv sp, t6");
+  rvEmit("  ret");
+  rvEmitBlank();
 }
 
-void updateJ(RvJump* jmp, CodeAddress label) {
-  rvPatch(jmp, label);
-}
-
-void updateFJ(RvJump* jmp, CodeAddress label) {
-  rvPatch(jmp, label);
-}
-
-/* ------------------------------------------------------------------------ */
-/* Store                                                                    */
-/* ------------------------------------------------------------------------ */
-
-/* s[s[t-1]] := s[t]; t := t-2.
- *
- * The destination address sits one word below the value on the stack.
- */
-void genST(void) {
-  loadTopAddress();
-  rvEmit("addi t1, %s, %d", RV_STACK_TOP, -WORD_SIZE);
-  rvEmit("lw t0, 0(%s)", RV_STACK_TOP);   /* value               */
-  rvEmit("lw t2, 0(t1)");                 /* destination address  */
-  rvEmit("sw t0, 0(t2)");
-  rvEmit("addi %s, %s, %d", RV_STACK_TOP, RV_STACK_TOP, -2 * WORD_SIZE);
-}
-
-/* ------------------------------------------------------------------------ */
-/* Calls                                                                    */
-/* ------------------------------------------------------------------------ */
-
-/* Build the frame of a callee and jump to it.
- *
- * The caller reserved four words with INT 4, pushed the arguments above
- * them, and wound the stack back with DCT 4+k. At the moment of the call
- * the stack top t therefore points at the last reserved word and the
- * arguments sit at t+1 .. t+k in word terms. The activation record of the
- * callee starts just above t:
- *
- *   b+0   return value    (functions only)
- *   b+1   dynamic link    (the caller frame base)
- *   b+2   return address
- *   b+3   static link     (frame base of the declaring scope)
- *   b+4   first parameter, then the remaining parameters, then locals
- *
- * The callee opens its block with INT frameSize, and frameSize counts the
- * four header words plus the parameters plus the locals, so that INT lands
- * the stack top on the last word of the frame. Nothing else has to move t.
- *
- * The static link is resolved in the CALLER frame, so it is computed before
- * the frame base is switched over. The return address is a compile time
- * label of the instruction after the jump, so it is written into the frame
- * before the callee starts: storing ra after the call would be too late,
- * because the callee has already overwritten it.
- */
-static int callSiteCounter = 0;
-
-void genCALL(int level, CodeAddress label) {
-  int site = callSiteCounter++;
-
-  /* t0 = frame base of the scope where the callee was declared. */
-  genBaseOfLevel(level);
-
-  /* t1 = frame base of the callee = stack top + one word. */
-  rvEmit("addi t1, %s, %d", RV_STACK_TOP, WORD_SIZE);
-
-  rvEmit("sw x0, %d(t1)", wordOffset(RETURN_VALUE_OFFSET));
-  rvEmit("sw %s, %d(t1)", RV_FRAME_BASE, wordOffset(DYNAMIC_LINK_OFFSET));
-  rvEmit("la t2, .Lret%d", site);
-  rvEmit("sw t2, %d(t1)", wordOffset(RETURN_ADDRESS_OFFSET));
-  rvEmit("sw t0, %d(t1)", wordOffset(STATIC_LINK_OFFSET));
-
-  /* Enter the callee. t stays where it is: the callee's own INT places it
-   * on the last word of its frame. */
-  rvEmit("addi %s, t1, 0", RV_FRAME_BASE);
-
-  rvMarkTarget(label);
-  rvEmit("jal x0, .L%d", label);
-  rvEmit(".Lret%d:", site);
-}
-
-/* Restore the frame of the caller and jump back.
- *
- * The dynamic link of the current frame holds the caller's frame base and
- * the third word of the current frame holds the return address. Both are
- * read before the frame base moves.
- */
-static void genReturn(void) {
-  rvEmit("lw t0, %d(%s)", wordOffset(DYNAMIC_LINK_OFFSET), RV_FRAME_BASE);
-  rvEmit("lw t1, %d(%s)", wordOffset(RETURN_ADDRESS_OFFSET), RV_FRAME_BASE);
-  rvEmit("addi %s, t0, 0", RV_FRAME_BASE);
-  rvEmit("jr t1");
-}
-
-/* Exit a procedure: the result is discarded and the caller's stack top is
- * restored. The caller's top is one word below the callee frame base. */
-void genEP(void) {
-  rvEmit("addi %s, %s, -%d", RV_STACK_TOP, RV_FRAME_BASE, WORD_SIZE);
-  genReturn();
-}
-
-/* Exit a function: the return value already sits in the return value slot
- * of the frame, which is exactly the word the caller expects on top of its
- * stack, so t simply becomes the callee frame base. */
-void genEF(void) {
-  rvEmit("addi %s, %s, 0", RV_STACK_TOP, RV_FRAME_BASE);
-  genReturn();
+void genProgramExit(FramePatch patch) {
+  Scope* scope = symtab->currentScope;
+  int totalBytes = 0;
+  if (scope->frameSize > RESERVED_WORDS || scope->tempMax > 0) {
+    totalBytes = (scope->frameSize + scope->tempMax) * WORD_SIZE;
+  }
+  patchFrameAlloc(patch, totalBytes);
+  rvEmit("  li a7, %d", ECALL_EXIT);
+  rvEmit("  ecall");
 }
 
 /* ------------------------------------------------------------------------ */
-/* Input and output                                                         */
+/* LValues & memory access                                                  */
 /* ------------------------------------------------------------------------ */
 
-/* Read an integer and push it.
- *
- * The parser treats the read as an expression: `compileArgument` and
- * `compileExpression` expect exactly one word to appear on the stack, and
- * the store that follows (`x := READI`) pops the address it pushed earlier
- * together with this value. So the stack top moves UP by one word and the
- * value is what lands there. Reading through an address on the stack would
- * consume the caller's operand instead.
- */
-void genRI(void) {
-  rvEmit("li a7, %d", ECALL_READ_INT);
-  rvEmit("ecall");
-  rvEmit("addi %s, %s, %d", RV_STACK_TOP, RV_STACK_TOP, WORD_SIZE);
-  rvEmit("sw a0, 0(%s)", RV_STACK_TOP);
+LValue genLValueBase(Object* var) {
+  LValue lv;
+  memset(&lv, 0, sizeof(lv));
+
+  switch (var->kind) {
+  case OBJ_VARIABLE:
+    lv.kind = LVAL_LOCAL;
+    lv.level = computeNestedLevel(var->varAttrs->scope);
+    lv.byteOffset = -(var->varAttrs->localOffset + sizeOfType(var->varAttrs->type)) * WORD_SIZE;
+    break;
+  case OBJ_PARAMETER:
+    lv.kind = (var->paramAttrs->kind == PARAM_REFERENCE) ? LVAL_REF_PARAM : LVAL_LOCAL;
+    lv.level = computeNestedLevel(var->paramAttrs->scope);
+    lv.byteOffset = -(var->paramAttrs->localOffset + 1) * WORD_SIZE;
+    break;
+  case OBJ_FUNCTION:
+    lv.kind = LVAL_LOCAL;
+    lv.level = computeNestedLevel(var->funcAttrs->scope);
+    lv.byteOffset = -16; /* RV slot */
+    break;
+  default:
+    lv.kind = LVAL_LOCAL;
+    lv.level = 0;
+    lv.byteOffset = 0;
+    break;
+  }
+  return lv;
 }
 
-/* Read a character and push it. Same shape as genRI. */
-void genRC(void) {
-  rvEmit("li a7, %d", ECALL_READ_CHAR);
-  rvEmit("ecall");
-  rvEmit("addi %s, %s, %d", RV_STACK_TOP, RV_STACK_TOP, WORD_SIZE);
-  rvEmit("sw a0, 0(%s)", RV_STACK_TOP);
+Val genLValueAddr(LValue lv) {
+  const char* base;
+  int r;
+
+  if (lv.kind == LVAL_ADDR)
+    return lv.addr;
+
+  base = emitStaticBase(lv.level);
+  r = regAlloc();
+  if (lv.kind == LVAL_REF_PARAM) {
+    emitLoadOffset(regName(r), base, lv.byteOffset);
+  } else {
+    emitAddImm(regName(r), base, lv.byteOffset);
+  }
+  return valReg(r);
 }
 
-/* Write the integer on top of the stack. */
-void genWRI(void) {
-  loadTopAddress();
-  rvEmit("lw a0, 0(%s)", RV_STACK_TOP);
-  rvEmit("li a7, %d", ECALL_PRINT_INT);
-  rvEmit("ecall");
-  rvEmit("addi %s, %s, %d", RV_STACK_TOP, RV_STACK_TOP, -WORD_SIZE);
+Val genIndexStep(Val addr, Val idx, Type* arrayType) {
+  int elemBytes = sizeOfType(arrayType->elementType) * WORD_SIZE;
+  addr = valEnsureReg(addr);
+
+  if (idx.kind == VAL_IMM) {
+    emitAddImm(regName(addr.reg), regName(addr.reg), idx.imm * elemBytes);
+    return addr;
+  }
+
+  idx = valEnsureReg(idx);
+  if (elemBytes == 4) {
+    rvEmit("  slli %s, %s, 2", regName(idx.reg), regName(idx.reg));
+  } else if (elemBytes == 8) {
+    rvEmit("  slli %s, %s, 3", regName(idx.reg), regName(idx.reg));
+  } else if (elemBytes == 16) {
+    rvEmit("  slli %s, %s, 4", regName(idx.reg), regName(idx.reg));
+  } else if (elemBytes != 1) {
+    rvEmit("  li t6, %d", elemBytes);
+    rvEmit("  mul %s, %s, t6", regName(idx.reg), regName(idx.reg));
+  }
+  rvEmit("  add %s, %s, %s", regName(addr.reg), regName(addr.reg), regName(idx.reg));
+  valFree(idx);
+  return addr;
 }
 
-/* Write the character on top of the stack. */
-void genWRC(void) {
-  loadTopAddress();
-  rvEmit("lw a0, 0(%s)", RV_STACK_TOP);
-  rvEmit("li a7, %d", ECALL_PRINT_CHAR);
-  rvEmit("ecall");
-  rvEmit("addi %s, %s, %d", RV_STACK_TOP, RV_STACK_TOP, -WORD_SIZE);
+Val genLoadLValue(LValue lv) {
+  const char* base;
+  int r;
+
+  if (lv.kind == LVAL_ADDR) {
+    Val a = valEnsureReg(lv.addr);
+    rvEmit("  lw %s, 0(%s)", regName(a.reg), regName(a.reg));
+    return a;
+  }
+
+  base = emitStaticBase(lv.level);
+  r = regAlloc();
+  emitLoadOffset(regName(r), base, lv.byteOffset);
+  if (lv.kind == LVAL_REF_PARAM) {
+    rvEmit("  lw %s, 0(%s)", regName(r), regName(r));
+  }
+  return valReg(r);
 }
 
-/* Write a newline. */
-void genWLN(void) {
-  rvEmit("li a0, 10");
-  rvEmit("li a7, %d", ECALL_PRINT_CHAR);
-  rvEmit("ecall");
+void genStoreLValue(LValue lv, Val val) {
+  const char* valRegName;
+  int valIsZero = (val.kind == VAL_IMM && val.imm == 0);
+
+  if (valIsZero) {
+    valRegName = "zero";
+  } else {
+    val = valEnsureReg(val);
+    valRegName = regName(val.reg);
+  }
+
+  if (lv.kind == LVAL_LOCAL) {
+    const char* base = emitStaticBase(lv.level);
+    emitStoreOffset(valRegName, base, lv.byteOffset);
+  } else if (lv.kind == LVAL_REF_PARAM) {
+    const char* base = emitStaticBase(lv.level);
+    emitLoadOffset("t6", base, lv.byteOffset);
+    rvEmit("  sw %s, 0(t6)", valRegName);
+  } else { /* LVAL_ADDR */
+    Val a = valEnsureReg(lv.addr);
+    rvEmit("  sw %s, 0(%s)", valRegName, regName(a.reg));
+    valFree(a);
+  }
+
+  if (!valIsZero)
+    valFree(val);
 }
 
-/* Halt the program. */
-void genHL(void) {
-  rvEmit("li a7, %d", ECALL_EXIT);
-  rvEmit("ecall");
+LValue lvalueSpillAddr(LValue lv) {
+  if (lv.kind == LVAL_ADDR) {
+    lv.addr = valSpill(lv.addr);
+  }
+  return lv;
 }
 
 /* ------------------------------------------------------------------------ */
-/* Objects                                                                   */
+/* Arithmetic with constant folding and immediate forms                     */
 /* ------------------------------------------------------------------------ */
 
-void genVariableAddress(Object* var) {
-  genLA(computeNestedLevel(VARIABLE_SCOPE(var)), VARIABLE_OFFSET(var));
+Val genAdd(Val lhs, Val rhs) {
+  if (lhs.kind == VAL_IMM && rhs.kind == VAL_IMM)
+    return valImm(lhs.imm + rhs.imm);
+
+  if (rhs.kind == VAL_IMM) {
+    lhs = valEnsureReg(lhs);
+    emitAddImm(regName(lhs.reg), regName(lhs.reg), rhs.imm);
+    return lhs;
+  }
+  if (lhs.kind == VAL_IMM) {
+    rhs = valEnsureReg(rhs);
+    emitAddImm(regName(rhs.reg), regName(rhs.reg), lhs.imm);
+    return rhs;
+  }
+
+  lhs = valEnsureReg(lhs);
+  rhs = valEnsureReg(rhs);
+  rvEmit("  add %s, %s, %s", regName(lhs.reg), regName(lhs.reg), regName(rhs.reg));
+  valFree(rhs);
+  return lhs;
 }
 
-void genVariableValue(Object* var) {
-  genLV(computeNestedLevel(VARIABLE_SCOPE(var)), VARIABLE_OFFSET(var));
+Val genSub(Val lhs, Val rhs) {
+  if (lhs.kind == VAL_IMM && rhs.kind == VAL_IMM)
+    return valImm(lhs.imm - rhs.imm);
+
+  if (rhs.kind == VAL_IMM) {
+    lhs = valEnsureReg(lhs);
+    emitAddImm(regName(lhs.reg), regName(lhs.reg), -rhs.imm);
+    return lhs;
+  }
+
+  lhs = valEnsureReg(lhs);
+  rhs = valEnsureReg(rhs);
+  rvEmit("  sub %s, %s, %s", regName(lhs.reg), regName(lhs.reg), regName(rhs.reg));
+  valFree(rhs);
+  return lhs;
 }
 
-void genParameterAddress(Object* param) {
-  genLA(computeNestedLevel(PARAMETER_SCOPE(param)), PARAMETER_OFFSET(param));
+Val genMul(Val lhs, Val rhs) {
+  if (lhs.kind == VAL_IMM && rhs.kind == VAL_IMM)
+    return valImm(lhs.imm * rhs.imm);
+
+  if (rhs.kind == VAL_IMM) {
+    lhs = valEnsureReg(lhs);
+    if (rhs.imm == 0) {
+      rvEmit("  li %s, 0", regName(lhs.reg));
+    } else if (rhs.imm == 1) {
+      /* no-op */
+    } else if (rhs.imm == 2) {
+      rvEmit("  slli %s, %s, 1", regName(lhs.reg), regName(lhs.reg));
+    } else if (rhs.imm == 4) {
+      rvEmit("  slli %s, %s, 2", regName(lhs.reg), regName(lhs.reg));
+    } else if (rhs.imm == 8) {
+      rvEmit("  slli %s, %s, 3", regName(lhs.reg), regName(lhs.reg));
+    } else {
+      rvEmit("  li t6, %d", rhs.imm);
+      rvEmit("  mul %s, %s, t6", regName(lhs.reg), regName(lhs.reg));
+    }
+    return lhs;
+  }
+  if (lhs.kind == VAL_IMM) {
+    return genMul(rhs, lhs);
+  }
+
+  lhs = valEnsureReg(lhs);
+  rhs = valEnsureReg(rhs);
+  rvEmit("  mul %s, %s, %s", regName(lhs.reg), regName(lhs.reg), regName(rhs.reg));
+  valFree(rhs);
+  return lhs;
 }
 
-void genParameterValue(Object* param) {
-  genLV(computeNestedLevel(PARAMETER_SCOPE(param)), PARAMETER_OFFSET(param));
+Val genDiv(Val lhs, Val rhs) {
+  if (lhs.kind == VAL_IMM && rhs.kind == VAL_IMM && rhs.imm != 0)
+    return valImm(lhs.imm / rhs.imm);
+
+  if (rhs.kind == VAL_IMM) {
+    lhs = valEnsureReg(lhs);
+    if (rhs.imm != 1) {
+      rvEmit("  li t6, %d", rhs.imm);
+      rvEmit("  div %s, %s, t6", regName(lhs.reg), regName(lhs.reg));
+    }
+    return lhs;
+  }
+
+  lhs = valEnsureReg(lhs);
+  rhs = valEnsureReg(rhs);
+  rvEmit("  div %s, %s, %s", regName(lhs.reg), regName(lhs.reg), regName(rhs.reg));
+  valFree(rhs);
+  return lhs;
 }
 
-void genReturnValueAddress(Object* func) {
-  genLA(computeNestedLevel(FUNCTION_SCOPE(func)), RETURN_VALUE_OFFSET);
-}
-
-/* index * BYTES per element, added to the element base on the stack.
- *
- * The stack machine multiplies by the size in words because its addresses
- * are word indices. The RISC-V backend addresses bytes, so the element size
- * is multiplied by WORD_SIZE here -- the single place where that conversion
- * for array indexing lives. */
-void genArrayElementAddress(Type* arrayType) {
-  genLC(sizeOfType(arrayType->elementType) * WORD_SIZE);
-  genML();
-  genAD();
-}
-
-void genArrayElementValue(Type* arrayType) {
-  genArrayElementAddress(arrayType);
-  genLI();
-}
-
-void genPredefinedProcedureCall(Object* proc) {
-  if (proc == writeiProcedure)
-    genWRI();
-  else if (proc == writecProcedure)
-    genWRC();
-  else if (proc == writelnProcedure)
-    genWLN();
-}
-
-void genProcedureCall(Object* proc) {
-  int level = computeNestedLevel(proc->procAttrs->scope->outer);
-  genCALL(level, proc->procAttrs->codeAddress);
-}
-
-void genPredefinedFunctionCall(Object* func) {
-  if (func == readiFunction)
-    genRI();
-  else if (func == readcFunction)
-    genRC();
-}
-
-void genFunctionCall(Object* func) {
-  int level = computeNestedLevel(func->funcAttrs->scope->outer);
-  genCALL(level, func->funcAttrs->codeAddress);
+Val genNeg(Val v) {
+  if (v.kind == VAL_IMM)
+    return valImm(-v.imm);
+  v = valEnsureReg(v);
+  rvEmit("  neg %s, %s", regName(v.reg), regName(v.reg));
+  return v;
 }
 
 /* ------------------------------------------------------------------------ */
-/* Buffer management                                                         */
+/* Control flow                                                             */
 /* ------------------------------------------------------------------------ */
 
-CodeAddress getCurrentCodeAddress(void) {
-  return rvHere();
+void genJump(int targetLabel) {
+  rvEmit("  j .L%d", targetLabel);
+}
+
+void genBranchIfFalse(TokenType op, Val left, Val right, int falseLabel) {
+  const char* rL;
+  const char* rR;
+  const char* br = "bne";
+
+  if (left.kind == VAL_IMM && right.kind == VAL_IMM) {
+    int cond = 0;
+    switch (op) {
+    case SB_EQ:  cond = (left.imm == right.imm); break;
+    case SB_NEQ: cond = (left.imm != right.imm); break;
+    case SB_LT:  cond = (left.imm <  right.imm); break;
+    case SB_LE:  cond = (left.imm <= right.imm); break;
+    case SB_GT:  cond = (left.imm >  right.imm); break;
+    case SB_GE:  cond = (left.imm >= right.imm); break;
+    default: break;
+    }
+    if (!cond) genJump(falseLabel);
+    return;
+  }
+
+  if (left.kind == VAL_IMM) {
+    if (left.imm == 0) {
+      rL = "zero";
+    } else {
+      rvEmit("  li t6, %d", left.imm);
+      rL = "t6";
+    }
+  } else {
+    left = valEnsureReg(left);
+    rL = regName(left.reg);
+  }
+
+  if (right.kind == VAL_IMM) {
+    if (right.imm == 0) {
+      rR = "zero";
+    } else {
+      rvEmit("  li t5, %d", right.imm);
+      rR = "t5";
+    }
+  } else {
+    right = valEnsureReg(right);
+    rR = regName(right.reg);
+  }
+
+  switch (op) {
+  case SB_EQ:  br = "bne"; break;
+  case SB_NEQ: br = "beq"; break;
+  case SB_LT:  br = "bge"; break;
+  case SB_LE:  br = "bgt"; break;
+  case SB_GT:  br = "ble"; break;
+  case SB_GE:  br = "blt"; break;
+  default: break;
+  }
+
+  rvEmit("  %s %s, %s, .L%d", br, rL, rR, falseLabel);
+  valFree(left);
+  valFree(right);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Calls and predefined I/O                                                 */
+/* ------------------------------------------------------------------------ */
+
+int isPredefinedProcedure(Object* proc) {
+  return ((proc == writeiProcedure) ||
+          (proc == writecProcedure) ||
+          (proc == writelnProcedure));
 }
 
 int isPredefinedFunction(Object* func) {
-  return ((func == readiFunction) || (func == readcFunction));
+  return ((func == readiFunction) ||
+          (func == readcFunction));
 }
 
-int isPredefinedProcedure(Object* proc) {
-  return ((proc == writeiProcedure) || (proc == writecProcedure) || (proc == writelnProcedure));
+void genPredefinedProcCall(Object* proc, Val args[], int argCount) {
+  if (proc == writeiProcedure) {
+    if (argCount > 0) emitMoveValTo("a0", args[0]);
+    rvEmit("  li a7, %d", ECALL_PRINT_INT);
+    rvEmit("  ecall");
+  } else if (proc == writecProcedure) {
+    if (argCount > 0) emitMoveValTo("a0", args[0]);
+    rvEmit("  li a7, %d", ECALL_PRINT_CHAR);
+    rvEmit("  ecall");
+  } else if (proc == writelnProcedure) {
+    rvEmit("  li a0, 10");
+    rvEmit("  li a7, %d", ECALL_PRINT_CHAR);
+    rvEmit("  ecall");
+  }
 }
+
+Val genPredefinedFuncCall(Object* func) {
+  int r;
+  if (func == readiFunction) {
+    rvEmit("  li a7, %d", ECALL_READ_INT);
+    rvEmit("  ecall");
+  } else if (func == readcFunction) {
+    rvEmit("  li a7, %d", ECALL_READ_CHAR);
+    rvEmit("  ecall");
+  }
+  if (regFreeCount() > 0) {
+    r = regAlloc();
+    rvEmit("  mv %s, a0", regName(r));
+    return valReg(r);
+  } else {
+    Val s;
+    s.kind = VAL_SPILL;
+    s.reg = -1;
+    s.imm = 0;
+    s.spillOffset = allocFrameTemp();
+    emitStoreOffset("a0", "s0", s.spillOffset);
+    return s;
+  }
+}
+
+static Val genCallCommon(Object* obj, int isFunc, Val args[], int argCount) {
+  int inArgs[NUM_TEMP_REGS];
+  int savedRegs[NUM_TEMP_REGS];
+  int savedCount = 0;
+  int extraStackArgs = (argCount > 8) ? (argCount - 8) : 0;
+  int i, regArgs, level, targetLabel;
+  Scope* parentScope;
+
+  for (i = 0; i < NUM_TEMP_REGS; i++) inArgs[i] = 0;
+  for (i = 0; i < argCount; i++) {
+    if (args[i].kind == VAL_REG && args[i].reg >= 0 && args[i].reg < NUM_TEMP_REGS)
+      inArgs[args[i].reg] = 1;
+  }
+  for (i = 0; i < NUM_TEMP_REGS; i++) {
+    if (regUsed[i] && !inArgs[i])
+      savedRegs[savedCount++] = i;
+  }
+
+  /* Save live caller-saved temp registers across the call */
+  if (savedCount > 0) {
+    rvEmit("  addi sp, sp, %d", -(savedCount * WORD_SIZE));
+    for (i = 0; i < savedCount; i++) {
+      rvEmit("  sw %s, %d(sp)", regName(savedRegs[i]), i * WORD_SIZE);
+    }
+  }
+
+  /* Push extra arguments (> 8) onto hardware stack */
+  if (extraStackArgs > 0) {
+    rvEmit("  addi sp, sp, %d", -(extraStackArgs * WORD_SIZE));
+    for (i = 8; i < argCount; i++) {
+      emitMoveValTo("t6", args[i]);
+      rvEmit("  sw t6, %d(sp)", (i - 8) * WORD_SIZE);
+    }
+  }
+
+  /* Place first <= 8 arguments into a0..a7 */
+  regArgs = (argCount < 8) ? argCount : 8;
+  for (i = 0; i < regArgs; i++) {
+    char aReg[8];
+    snprintf(aReg, sizeof(aReg), "a%d", i);
+    emitMoveValTo(aReg, args[i]);
+  }
+
+  /* Compute static link into t5 */
+  parentScope = isFunc ? obj->funcAttrs->scope->outer : obj->procAttrs->scope->outer;
+  level = computeNestedLevel(parentScope);
+  if (level == 0) {
+    rvEmit("  mv t5, s0");
+  } else {
+    rvEmit("  lw t5, -12(s0)");
+    for (i = 1; i < level; i++) {
+      rvEmit("  lw t5, -12(t5)");
+    }
+  }
+
+  targetLabel = isFunc ? obj->funcAttrs->codeAddress : obj->procAttrs->codeAddress;
+  rvEmit("  call .L%d", targetLabel);
+
+  if (extraStackArgs > 0) {
+    rvEmit("  addi sp, sp, %d", extraStackArgs * WORD_SIZE);
+  }
+
+  if (savedCount > 0) {
+    for (i = 0; i < savedCount; i++) {
+      rvEmit("  lw %s, %d(sp)", regName(savedRegs[i]), i * WORD_SIZE);
+    }
+    rvEmit("  addi sp, sp, %d", savedCount * WORD_SIZE);
+  }
+
+  if (isFunc) {
+    if (regFreeCount() > 0) {
+      int r = regAlloc();
+      rvEmit("  mv %s, a0", regName(r));
+      return valReg(r);
+    } else {
+      Val s;
+      s.kind = VAL_SPILL;
+      s.reg = -1;
+      s.imm = 0;
+      s.spillOffset = allocFrameTemp();
+      emitStoreOffset("a0", "s0", s.spillOffset);
+      return s;
+    }
+  }
+
+  return valImm(0);
+}
+
+void genProcCall(Object* proc, Val args[], int argCount) {
+  genCallCommon(proc, 0, args, argCount);
+}
+
+Val genFuncCall(Object* func, Val args[], int argCount) {
+  return genCallCommon(func, 1, args, argCount);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Code buffer lifecycle                                                    */
+/* ------------------------------------------------------------------------ */
 
 void initCodeBuffer(void) {
   rvInit();
@@ -557,12 +802,9 @@ void cleanCodeBuffer(void) {
 }
 
 int serialize(char* fileName) {
-  FILE *f;
-
-  f = fopen(fileName, "w");
+  FILE* f = fopen(fileName, "w");
   if (f == NULL) return IO_ERROR;
   rvPrint(f);
   fclose(f);
   return IO_SUCCESS;
 }
-

@@ -1,212 +1,190 @@
-# Thiết kế kỹ thuật Backend RISC-V cho Trình biên dịch KPL
+# Thiết kế kỹ thuật Trình biên dịch trực tiếp KPL → RISC-V (RV32IM)
 
 ## 1. Mục đích tài liệu
 
-Tài liệu này mô tả thiết kế kỹ thuật của backend sinh mã hợp ngữ RISC-V (RV32IM) cho trình biên dịch KPL (bài tập lớn môn học HUST IT3322E). Mục tiêu của backend là biên dịch chương trình KPL sang hợp ngữ RV32IM chạy được trên trình giả lập RARS 1.6, với kết quả thực thi trùng khớp hoàn toàn so với máy ngăn xếp tham chiếu. Tài liệu tập trung vào mô hình thực thi, ánh xạ lệnh, cơ chế phát nhãn và các quyết định thiết kế phục vụ kiểm tra, bảo trì và vấn đáp.
+Tài liệu này mô tả thiết kế kỹ thuật của trình biên dịch **KPL → RISC-V (`RV32IM`) trực tiếp** (`kpl-riscv`). Khác với cách tiếp cận mô phỏng máy ngăn xếp trung gian (dùng mảng `.data` `kpl_stack` và con trỏ đỉnh `s1` để `push`/`pop` từng toán hạng), phiên bản hiện tại biên dịch **trực tiếp** từ cú pháp KPL sang hợp ngữ RISC-V chuẩn:
 
-## 2. Kiến trúc tổng thể và ranh giới frontend/backend
+- Sử dụng **ngăn xếp phần cứng (`sp`)**, **con trỏ khung (`s0`/`fp`)**, **địa chỉ trở về (`ra`)**, **thanh ghi tham số/kết quả (`a0`–`a7`)** và **bể thanh ghi tạm (`t0`–`t4`)**.
+- Thực hiện tối ưu cục bộ ngay khi sinh mã: gộp hằng (constant folding), dùng dạng immediate (`addi`, `slli`, `zero`), rẽ nhánh trực tiếp (`beq`/`bne`/`blt`/`bge`/`ble`/`bgt`), và tự động spill vào frame khi biểu thức sâu.
+- Hỗ trợ đầy đủ đặc tả KPL (hàm/thủ tục lồng nhau, đệ quy, tham biến `VAR`, mảng nhiều chiều) cùng 2 mở rộng: **gán song song nhiều biến** (`x, y := e1, e2`) và **toán tử `sum`** (`sum e1, e2, ...`).
+- Kết quả thực thi khớp từng byte với toàn bộ 9/9 bài test chuẩn trên `tools/rvsim.py` và tương thích RARS 1.6.
 
-Trình biên dịch giữ nguyên toàn bộ phần frontend và bổ sung các mô-đun backend mới:
+---
+
+## 2. Kiến trúc tổng thể
+
+```mermaid
+flowchart LR
+  SRC[".kpl source"] --> LEX["scanner.c / reader.c<br/>(từ vựng + bộ đệm lookahead)"]
+  LEX --> PAR["parser.c<br/>(cú pháp + ngữ nghĩa + điều phối)"]
+  PAR <--> SYM["symtab.c / semantics.c<br/>(bảng ký hiệu, frame, temp slots)"]
+  PAR --> CG["codegen.c<br/>(cấp phát thanh ghi, Val/LValue,<br/>tối ưu hằng, gọi hàm, rẽ nhánh)"]
+  CG --> RV["riscv.c<br/>(buffer dòng, nhãn .Ln, vá dòng)"]
+  RV --> OUT[".s (RV32IM assembly)"]
+```
 
 | Thành phần | Tệp nguồn | Vai trò |
 | :--- | :--- | :--- |
-| Frontend (giữ nguyên) | `reader.c`, `charcode.c`, `token.c`, `scanner.c` | Đọc nguồn và phân tích từ vựng |
-| Frontend (giữ nguyên) | `parser.c` | Phân tích cú pháp và điều phối sinh mã |
-| Frontend (giữ nguyên) | `symtab.c`, `semantics.c` | Quản lý bảng ký hiệu và kiểm tra ngữ nghĩa |
-| Frontend (giữ nguyên) | `error.c`, `debug.c` | Báo lỗi và hỗ trợ gỡ lỗi |
-| Backend (viết mới) | `codegen.c`, `codegen.h` | Cài đặt đúng bộ hàm `gen*` mà `parser.c` gọi |
-| Backend (viết mới) | `riscv.c`, `riscv.h` | Bộ phát hợp ngữ: buffer dòng, nhãn, vá nhãn |
-| Backend (viết mới) | `instructions.h` | Định nghĩa cấu trúc/hằng số liên quan đến lệnh |
+| Từ vựng | `reader.c`, `charcode.c`, `token.c`, `scanner.c` | Đọc nguồn, tách token; `scanner.c` bổ sung bộ đệm stack lookahead (`peekTokenAfterIndexes`) để nhận diện gán nhiều biến |
+| Phân tích cú pháp | `parser.c`, `parser.h` | Phân tích cú pháp đệ quy xuống, trả về `Val` / `LValue` và gọi trực tiếp API sinh mã RISC-V |
+| Bảng ký hiệu & Ngữ nghĩa | `symtab.c`, `symtab.h`, `semantics.c`, `semantics.h` | Quản lý scope, tính `localOffset`/`frameSize`, cấp phát ô tạm trong frame (`allocFrameTemp`/`saveTempTop`/`restoreTempTop`), nhận diện `sum` theo ngữ cảnh (`isSumOperator`) |
+| Báo lỗi | `error.c`, `error.h` | Báo lỗi từ vựng, cú pháp, ngữ nghĩa (gồm `ERR_ASSIGN_COUNT_INCONSISTENCY`) |
+| Bộ sinh mã RISC-V | `codegen.c`, `codegen.h` | Quản lý bể thanh ghi `t0`–`t4`, spill tự động, tính địa chỉ/mảng, số học + constant folding, rẽ nhánh trực tiếp, prologue/epilogue và quy ước gọi hàm chuẩn |
+| Bộ phát hợp ngữ | `riscv.c`, `riscv.h` | Giữ danh sách dòng hợp ngữ, cấp phát nhãn `.L<id>`, vá dòng kích thước frame và xuất `.s` |
+| Trình điều khiển | `main.c` | Xử lý tham số dòng lệnh `kplc <input.kpl> <output.s> [-dump]` |
 
-Điểm thay đổi ở frontend được giới hạn tối thiểu:
-- `parser.c` chỉ sửa 2 chỗ:
-  1. Đổi kiểu handle lệnh nhảy từ `Instruction*` sang `RvJump*`.
-  2. Trong `compileIndexes`, gọi `genArrayElementAddress(arrayType)` thay cho chuỗi `genLC(sizeOfType)`, `genML()`, `genAD()`, vì phép nhân chỉ số mảng phải tính theo đơn vị byte.
-- `symtab.c` hoàn thiện hai hàm:
-  - `sizeOfType()`: tính kích thước kiểu theo đơn vị TỪ (word), xử lý đệ quy đối với kiểu mảng.
-  - `declareObject()`: gán `localOffset = frameSize` hiện tại rồi tăng `frameSize` (biến tăng theo `sizeOfType`, tham số luôn tăng 1); với hàm và thủ tục, ghi `scope->outer` bằng phạm vi hiện tại để thiết lập liên kết tĩnh.
+---
 
-## 3. Mô hình bộ nhớ và thanh ghi
+## 3. Quy ước thanh ghi và mô hình ngăn xếp
 
-Máy ngăn xếp tham chiếu sử dụng mảng `s[]`, con trỏ đáy khung hiện tại `b` (đơn vị TỪ) và chỉ số đỉnh ngăn xếp `t` (đơn vị TỪ). Backend ánh xạ trạng thái này sang bộ nhớ và thanh ghi RISC-V như sau:
+Trình biên dịch dùng trực tiếp ngăn xếp phần cứng `sp` (tăng trưởng **đi xuống** về phía địa chỉ thấp), không cần vùng `.data` `kpl_stack` hay con trỏ ngăn xếp phần mềm `s1`.
 
-- Ngăn xếp thực thi được cấp phát tĩnh trong phân đoạn `.data` tại nhãn `kpl_stack` với kích thước `.space 262144` (262144 byte, tương ứng 65536 từ 32-bit).
-- `s0`: lưu `b * 4`, tức địa chỉ BYTE của đáy khung hiện tại.
-- `s1`: lưu địa chỉ BYTE của phần tử đỉnh ngăn xếp `s[t]`.
-- Các thanh ghi tạm: `t0`, `t1`, `t2`, `t3`, và `t6` (chỉ dùng nội bộ trong `emitAddImmediate`).
-- Các thanh ghi hệ thống: `a0` và `a7` dùng cho lời gọi `ecall`.
-
-Quy ước thao tác ngăn xếp trên `s1`:
-- Đẩy giá trị `x` (`push x`):
-  ```asm
-  addi s1, s1, 4
-  sw x, 0(s1)
-  ```
-- Lấy/bỏ một từ trên đỉnh (`pop`):
-  ```asm
-  addi s1, s1, -4
-  ```
-
-Khởi tạo ở đầu hàm `main`:
-```asm
-la s0, kpl_stack
-la s1, kpl_stack
-addi s1, s1, -4
-```
-Với giá trị khởi tạo `s1 = kpl_stack - 4`, thao tác `push` đầu tiên sẽ tăng `s1` lên 4 byte và ghi đúng vào phần tử đầu tiên `kpl_stack[0]`.
-
-## 4. Bố cục bản ghi kích hoạt và liên kết tĩnh
-
-Mỗi bản ghi kích hoạt (activation record) có phần đầu cố định gồm `RESERVED_WORDS = 4` từ, tính từ đáy khung `b`:
-
-| Vị trí (TỪ) | Độ lệch (BYTE) | Trường | Ý nghĩa |
-| :--- | :--- | :--- | :--- |
-| `b + 0` | `0(s0)` | RV | Giá trị trả về (chỉ dùng cho hàm) |
-| `b + 1` | `4(s0)` | DL | Liên kết động (đáy khung nơi gọi) |
-| `b + 2` | `8(s0)` | RA | Địa chỉ quay về sau lời gọi |
-| `b + 3` | `12(s0)` | SL | Liên kết tĩnh (đáy khung phạm vi khai báo) |
-| `b + 4..` | `16(s0)..` | Tham số, biến cục bộ | Các tham số hình thức rồi đến biến cục bộ |
-
-Để truy cập biến hoặc tham số ở mức lồng `level` (tính tương đối từ khung hiện tại), hàm `base(level)` được tính theo chuỗi liên kết tĩnh:
-- `base(0) = s0`
-- `base(k + 1) = mem[base(k) + 12]`
-
-## 5. Sinh mã lời gọi và trở về
-
-### 5.1. Sinh mã lời gọi (`genCALL`)
-
-Trước khi gọi `genCALL(level, label)`, `parser.c` đã sinh mã thực hiện lần lượt: `genINT(4)` (`s1 += 16`), đẩy `k` tham số lên ngăn xếp, và `genDCT(4 + k)` (`s1 -= (4 + k) * 4`). Tại thời điểm vào `genCALL`, đỉnh ngăn xếp là `T`, còn `k` tham số đã nằm sẵn tại `s[T + 5]..s[T + 4 + k]`.
-
-`genCALL(level, label)` phát ra chuỗi lệnh theo đúng thứ tự sau:
-1. `genBaseOfLevel(level)`: nạp `t0 = s0` rồi lặp `level` lần `lw t0, 12(t0)` để lấy `t0 = base(level)` trong khung của nơi gọi.
-2. `addi t1, s1, 4`: tính `t1 = T + 1`, chính là đáy khung mới của callee.
-3. `sw x0, 0(t1)`: khởi tạo RV = 0.
-4. `sw s0, 4(t1)`: lưu DL = đáy khung hiện tại của nơi gọi.
-5. `la t2, .LretN` và `sw t2, 8(t1)`: lưu RA = địa chỉ nhãn lệnh ngay sau lời gọi.
-6. `sw t0, 12(t1)`: lưu SL = `base(level)`.
-7. `addi s0, t1, 0`: chuyển `s0` sang khung mới.
-8. `jal x0, .L<đích>`: nhảy không điều kiện tới thân hàm/thủ tục.
-9. `.LretN:`: nhãn đích để callee quay về.
-
-Điểm mấu chốt: địa chỉ quay về RA được ghi trực tiếp từ hằng nhãn `.LretN` TRƯỚC khi nhảy. Nếu dùng thanh ghi `ra` của RISC-V và ghi ở phía callee, các lời gọi lồng nhau sẽ ghi đè `ra`. Sau khi callee mở khối, chính callee tự gọi `genINT(frameSize)` để đặt `s1` lên từ cuối của khung mình; nơi gọi không cần chỉnh lại `s1`.
-
-Ví dụ minh hoạ đoạn hợp ngữ do `genCALL(1, .L5)` phát ra:
-```asm
-  addi t0, s0, 0
-  lw t0, 12(t0)
-  addi t1, s1, 4
-  sw x0, 0(t1)
-  sw s0, 4(t1)
-  la t2, .Lret0
-  sw t2, 8(t1)
-  sw t0, 12(t1)
-  addi s0, t1, 0
-  jal x0, .L5
-.Lret0:
-```
-
-### 5.2. Sinh mã trở về (`genEP` và `genEF`)
-
-- Thoát thủ tục (`genEP`): đặt đỉnh ngăn xếp về ngay dưới đáy khung cũ (`s1 = s0 - 4`), khôi phục `s0` từ DL (`4(s0)`), nạp RA từ `8(s0)` và nhảy về bằng `jr`:
-  ```asm
-  addi s1, s0, -4
-  lw t0, 4(s0)
-  lw t1, 8(s0)
-  addi s0, t0, 0
-  jr t1
-  ```
-- Thoát hàm (`genEF`): giữ lại từ đầu tiên của khung (`b + 0`, nơi chứa RV) làm đỉnh ngăn xếp mới (`s1 = s0`), sau đó thực hiện cùng ba lệnh khôi phục và `jr`:
-  ```asm
-  addi s1, s0, 0
-  lw t0, 4(s0)
-  lw t1, 8(s0)
-  addi s0, t0, 0
-  jr t1
-  ```
-Sự khác biệt giữa `-4` và `0` xuất phát từ quy ước máy ngăn xếp: nơi gọi mong đợi giá trị trả về của hàm nằm trên đỉnh ngăn xếp sau khi lời gọi kết thúc, trong khi thủ tục không để lại giá trị nào.
-
-## 6. Bảng ánh xạ đầy đủ các lệnh máy ngăn xếp
-
-| Lệnh máy ngăn xếp | Hành vi và chuỗi lệnh RISC-V phát ra |
+| Thanh ghi | Vai trò trong `kpl-riscv` |
 | :--- | :--- |
-| `LA(level, off)` | `t0 = base(level) + off * 4` (qua `emitAddImmediate`); `push t0` |
-| `LV(level, off)` | `t0 = base(level) + off * 4` (qua `emitAddImmediate`); `lw t0, 0(t0)`; `push t0` |
-| `LC(c)` | Nạp hằng `c` (`li t0, c`); `push t0` |
-| `LI` | `lw t0, 0(s1)`; `lw t0, 0(t0)`; `sw t0, 0(s1)` |
-| `INT(q)` | Tăng `s1` thêm `q * 4` byte (qua `emitAddImmediate`) |
-| `DCT(q)` | Giảm `s1` đi `q * 4` byte (qua `emitAddImmediate`) |
-| `AD`, `SB`, `ML`, `DV` | `t1 = s1 - 4`; `t0 = mem[s1]` (phải); `t2 = mem[t1]` (trái); `op t0, t2, t0` (`add`/`sub`/`mul`/`div`); `sw t0, 0(t1)`; `s1 -= 4` |
-| `NEG` | `lw t0, 0(s1)`; `sub t0, x0, t0`; `sw t0, 0(s1)` |
-| `CV` | `lw t0, 0(s1)`; `addi s1, s1, 4`; `sw t0, 0(s1)` |
-| `EQ` | `t1 = s1 - 4`; `t0 = mem[s1]`; `t2 = mem[t1]`; `xor t3, t2, t0`; `sltiu t3, t3, 1`; `sw t3, 0(t1)`; `s1 -= 4` |
-| `NE` | `t1 = s1 - 4`; `t0 = mem[s1]`; `t2 = mem[t1]`; `xor t3, t2, t0`; `sltu t3, x0, t3`; `sw t3, 0(t1)`; `s1 -= 4` |
-| `LT` | `t1 = s1 - 4`; `t0 = mem[s1]`; `t2 = mem[t1]`; `slt t3, t2, t0`; `sw t3, 0(t1)`; `s1 -= 4` |
-| `GT` | `t1 = s1 - 4`; `t0 = mem[s1]`; `t2 = mem[t1]`; `slt t3, t0, t2`; `sw t3, 0(t1)`; `s1 -= 4` |
-| `LE` | `t1 = s1 - 4`; `t0 = mem[s1]`; `t2 = mem[t1]`; `slt t3, t0, t2`; `xori t3, t3, 1`; `sw t3, 0(t1)`; `s1 -= 4` |
-| `GE` | `t1 = s1 - 4`; `t0 = mem[s1]`; `t2 = mem[t1]`; `slt t3, t2, t0`; `xori t3, t3, 1`; `sw t3, 0(t1)`; `s1 -= 4` |
-| `ST` | `t1 = s1 - 4`; `t0 = mem[s1]` (giá trị); `t2 = mem[t1]` (địa chỉ đích); `sw t0, 0(t2)`; `s1 -= 8` |
-| `J` | `j .L<đích>` |
-| `FJ` | `lw t0, 0(s1)`; `addi s1, s1, -4`; `beq t0, x0, .L<đích>` |
-| `WRI` | `lw a0, 0(s1)`; `li a7, 1`; `ecall`; `addi s1, s1, -4` |
-| `WRC` | `lw a0, 0(s1)`; `li a7, 11`; `ecall`; `addi s1, s1, -4` |
-| `WLN` | `li a0, 10`; `li a7, 11`; `ecall` |
-| `RI` | `li a7, 5`; `ecall`; `push a0` |
-| `RC` | `li a7, 12`; `ecall`; `push a0` |
-| `HL` | `li a7, 10`; `ecall` |
+| `zero` (`x0`) | Hằng `0` (dùng trực tiếp khi gán `0` hoặc so sánh với `0`) |
+| `ra` (`x1`) | Địa chỉ trở về của lệnh `call` / `ret` |
+| `sp` (`x2`) | Con trỏ đỉnh ngăn xếp phần cứng (hardware stack pointer) |
+| `s0` (`x8`) | Con trỏ khung hiện tại (`fp`), luôn trỏ tới **đỉnh trên** của frame (`old sp`) |
+| `a0`–`a7` | Truyền 8 đối số đầu tiên khi gọi hàm/thủ tục; `a0` giữ giá trị trả về và đối số `ecall`; `a7` giữ mã dịch vụ `ecall` |
+| `t0`–`t4` | Bể 5 thanh ghi tạm cho đánh giá biểu thức (caller-saved) |
+| `t5` | Truyền **static link** khi gọi hàm/thủ tục; đồng thời là thanh ghi phụ khi cộng offset > 12 bit trên nền `t6` |
+| `t6` | Thanh ghi nội bộ cho duyệt chuỗi static link, nạp hằng/offset > 12 bit và khôi phục `sp` lúc thoát hàm |
 
-Lưu ý về `RI` và `RC`: hai lệnh này đẩy kết quả đọc được lên đỉnh ngăn xếp (`push a0`), không đọc qua con trỏ trên đỉnh ngăn xếp. `parser.c` xử lý `READI`/`READC` như một biểu thức: đẩy địa chỉ biến đích trước, gọi `RI`/`RC`, rồi phát `ST` để gán giá trị trên đỉnh ngăn xếp vào địa chỉ đó.
+---
 
-## 7. Bộ phát hợp ngữ và cơ chế nhãn
+## 4. Bố cục bản ghi kích hoạt (Activation Record) và Liên kết tĩnh
 
-Mô-đun `riscv.c` lưu toàn bộ chương trình hợp ngữ trong một mảng động các dòng lệnh. Mỗi phần tử gồm:
-- `text`: bộ đệm 256 byte chứa nội dung dòng hợp ngữ.
-- `jumpLine`: chỉ số dòng đích nếu là lệnh nhảy, hoặc `-1` nếu không phải.
+Mỗi khung kích hoạt tăng trưởng xuống dưới từ `s0` (`fp`), với phần header cố định `RESERVED_WORDS = 4` từ (16 byte):
 
-Cơ chế phát và vá nhãn hoạt động theo hai lượt:
-- `rvEmitJump(fmt)` phát một dòng có chứa chuỗi giữ chỗ `{L}` và trả về con trỏ `RvJump {lineIndex, target}`.
-- `rvPatch(jmp, target)` ghi chỉ số `target` vào `jumpLine` của dòng tương ứng và đánh dấu dòng `target` trong mảng `marks`.
-- `rvMarkTarget(target)` đánh dấu một dòng đích độc lập với `rvPatch`, dùng cho đích nhảy của lệnh gọi hàm/thủ tục.
-- `rvPrint()` duyệt toàn bộ mảng dòng: trước mỗi dòng `i`, nếu `marks[i]` được bật thì in nhãn `.L<i>:`; nếu dòng có `{L}` thì thay bằng `.L<target>`.
+| Độ lệch từ `s0` | Trường | Ý nghĩa |
+| :--- | :--- | :--- |
+| `-4(s0)` | Saved `ra` | Địa chỉ trở về của nơi gọi |
+| `-8(s0)` | Saved `s0` (DL) | Liên kết động — con trỏ khung của nơi gọi |
+| `-12(s0)` | Static Link (SL) | Con trỏ khung của phạm vi từ vựng chứa khai báo hàm/thủ tục |
+| `-16(s0)` | Return Value (RV) | Ô lưu giá trị trả về của hàm (khởi tạo bằng `0` khi vào hàm) |
+| `-20(s0)` trở xuống | Tham số, biến cục bộ, ô tạm | Tham số hình thức, biến cục bộ (scalar/mảng) và ô spill tạm |
 
-Nhờ mảng `marks`, nhãn chỉ được in ra tại những dòng thực sự có lệnh nhảy hoặc lời gọi trỏ tới, giúp mã hợp ngữ sạch và không sinh nhãn thừa. Đồng thời, mọi lời gọi đều phát `jal x0, .L<đích>` thay vì lệnh `call` phụ thuộc thanh ghi `ra`.
+```mermaid
+flowchart TB
+  subgraph Frame["Activation Record (địa chỉ giảm dần từ s0 xuống sp)"]
+    direction TB
+    h0["-4(s0)  · saved ra"]
+    h1["-8(s0)  · saved s0 (dynamic link)"]
+    h2["-12(s0) · static link (SL)"]
+    h3["-16(s0) · return value (RV, khởi tạo 0)"]
+    p0["-20(s0) · param 0 / biến cục bộ đầu tiên"]
+    v1["...     · biến cục bộ / mảng"]
+    tmp["...     · ô tạm (spill / địa chỉ mảng trong vòng lặp)"]
+  end
+  h0 --- h1 --- h2 --- h3 --- p0 --- v1 --- tmp
+```
 
-## 8. Immediate 12 bit và `emitAddImmediate`
+### Quy tắc tính địa chỉ biến và mảng
 
-Lệnh `addi` trong RV32I chỉ mã hoá được hằng số có dấu 12 bit trong khoảng `[-2048, 2047]`. Khi độ lệch biến cục bộ trong khung hoặc kích thước khung vượt quá giới hạn này (ví dụ mảng ba chiều trong `example8` cần hơn 4000 byte), trình hợp dịch sẽ báo lỗi nếu dùng trực tiếp `addi`.
+Trong `symtab.c`, mỗi biến/tham số có `localOffset` tính bằng từ (bắt đầu từ `4`), kích thước `S = sizeOfType(type)` từ:
+- Độ lệch byte cơ sở tính từ `s0`:
+  $$\text{byteOffset} = -(\text{localOffset} + S) \times 4$$
+- Với biến vô hướng ($S = 1$): nằm tại `-((localOffset + 1) * 4)(s0)`.
+- Với mảng ($S > 1$): chiếm vùng `[-(localOffset + S) * 4, -localOffset * 4)` tương đối theo `s0`; phần tử thứ `i` có địa chỉ `base + i * elemBytes`, nên chỉ số tăng lên vẫn nằm trọn trong vùng đã cấp phát của mảng.
 
-Hàm `emitAddImmediate(rd, rs, imm)` giải quyết bằng cách kiểm tra miền giá trị:
-- Nếu `-2048 <= imm <= 2047`: phát `addi rd, rs, imm`.
-- Ngược lại: phát `li t6, <imm>` rồi `add rd, rs, t6`.
+### Truy cập biến ở phạm vi ngoài (Static Link)
 
-Hàm này được sử dụng tại `LA`, `LV` (tính địa chỉ dịch chuyển trong khung) và `INT`, `DCT` (cấp phát hoặc giải phóng khung lớn).
+- Nếu biến nằm ngay phạm vi hiện tại (`level = 0`): truy cập trực tiếp bằng `s0` — **không phát thêm lệnh nào**.
+- Nếu `level > 0`: duyệt `level` bước qua `-12(...)` vào `t6`:
+  ```asm
+  lw t6, -12(s0)      # bước 1
+  lw t6, -12(t6)      # lặp (level - 1) lần
+  ```
+- Nhờ lưu `RV` tại `-16(s0)` thay vì chỉ giữ trong `a0`, một thủ tục lồng bên trong (như `psum1` trong `example9.kpl`) vẫn có thể gán giá trị trả về cho hàm bao ngoài (`fsum := s + t`) thông qua static link, và hàm không gán giá trị trả về (như `SUM` trong `example4.kpl`) luôn trả về `0`.
 
-## 9. Đánh địa chỉ mảng
+---
 
-`sizeOfType()` trong `symtab.c` trả về kích thước theo đơn vị TỪ, trong khi bộ nhớ RISC-V đánh địa chỉ theo BYTE. Nếu giữ cách làm cũ trong `parser.c` (`compileIndexes` tự nhân chỉ số với `sizeOfType(elementType)`), độ lệch tính ra sẽ sai 4 lần.
+## 5. Quy ước gọi hàm và trở về
 
-Do đó, `parser.c` gọi `genArrayElementAddress(arrayType)` từ `codegen.c`. Hàm này thực hiện:
-1. `genLC(sizeOfType(elementType) * 4)`
-2. `genML()`
-3. `genAD()`
+### Phía nơi gọi (`genCallCommon`)
 
-## 10. Những lỗi đã gặp và cách sửa
+1. Xác định các thanh ghi `t0`–`t4` đang chứa giá trị sống của biểu thức bên ngoài (không thuộc danh sách đối số của lời gọi này) và lưu chúng lên `sp`.
+2. Nếu có hơn 8 đối số: đẩy các đối số từ thứ 8 trở đi lên `sp` (nằm tại `0(s0)`, `4(s0)`, ... nhìn từ phía hàm được gọi).
+3. Chuyển 8 đối số đầu tiên vào `a0`–`a7`.
+4. Tính static link (`base(level)`) vào `t5`.
+5. Phát lệnh `call .L<target>`.
+6. Thu hồi đối số tràn trên `sp` (nếu có) và khôi phục các thanh ghi `t0`–`t4` đã lưu.
+7. Nếu là hàm: chuyển kết quả từ `a0` vào một thanh ghi tạm mới (hoặc spill nếu hết thanh ghi).
 
-1. **Nhãn đích của lời gọi hàm/thủ tục không được in**: `rvPrint()` chỉ in nhãn cho các dòng được đánh dấu trong `marks`. Ban đầu đích của `genCALL` không đi qua `rvPatch` nên bị bỏ sót nhãn. Khắc phục bằng cách thêm `rvMarkTarget(target)` để đánh dấu đích của lời gọi.
-2. **Khung rỗng bị ghi đè**: ban đầu đặt `s0 = s1` khi tạo khung mới, làm phần tử trên đỉnh khung trước bị trùng với `RV` của khung mới. Sửa thành `addi t1, s1, 4` rồi `addi s0, t1, 0`.
-3. **`RI`/`RC` làm sai đỉnh ngăn xếp (pop nhầm)**: nhầm lẫn rằng `RI`/`RC` tự lấy địa chỉ đích trên ngăn xếp rồi ghi vào đó. Thực tế `parser.c` đã đẩy địa chỉ đích trước rồi dùng `ST` sau, nên sửa `RI`/`RC` thành `push a0`.
-4. **Chỉ số mảng nhân theo đơn vị từ**: tính độ lệch mảng theo `sizeOfType(elementType)` khiến trỏ sai địa chỉ byte. Sửa `parser.c` sang gọi `genArrayElementAddress(arrayType)` để nhân thêm 4.
-5. **Tràn immediate 12 bit của `addi`**: các khung kích thước lớn (như `example8`) vượt quá 2047 byte làm `addi` không hợp lệ. Khắc phục bằng `emitAddImmediate` dùng `li t6, <imm>` kết hợp `add`.
-6. **`s0`/`s1` khởi tạo bằng 0**: khi chưa nạp địa chỉ `kpl_stack`, mọi thao tác ngăn xếp ghi vào vùng địa chỉ 0 không hợp lệ. Sửa phần khởi động `main` thành `la s0, kpl_stack`, `la s1, kpl_stack`, `addi s1, s1, -4`.
+### Phía hàm/thủ tục được gọi (`genBlockPrologue` / `genBlockEpilogue`)
 
-## 11. Kiểm thử
+```asm
+.L1:
+  addi sp, sp, -16          # cấp phát header 16 byte
+  sw ra, 12(sp)             # lưu ra tại -4(s0)
+  sw s0, 8(sp)              # lưu fp cũ tại -8(s0)
+  addi s0, sp, 16           # s0 = old sp
+  sw t5, -12(s0)            # lưu static link
+  sw zero, -16(s0)          # khởi tạo RV = 0 (chỉ cho hàm)
+  addi sp, sp, -<extra>     # vá ở cuối block sau khi biết tempMax
+  sw a0, -20(s0)            # lưu các tham số vào slot trong frame
+  ...
+  lw a0, -16(s0)            # nạp kết quả vào a0 (chỉ cho hàm)
+  lw ra, -4(s0)
+  mv t6, s0
+  lw s0, -8(s0)
+  mv sp, t6
+  ret
+```
 
-- Toàn bộ 9/9 chương trình mẫu đều biên dịch thành công sang hợp ngữ RV32IM và chạy ra kết quả khớp từng byte với các tệp chuẩn trong `tests/expected/`.
-- Cả 9 tệp `.s` đều được assembler của RARS 1.6 chấp nhận ở chế độ `a` (assemble only), kể cả bốn bài cần dữ liệu nhập mà RARS CLI không chạy được.
-- 5 chương trình không yêu cầu dữ liệu nhập từ bàn phím (`example1`, `example2`, `example5`, `example6`, `example7`) đã được chạy kiểm chứng trực tiếp trên RARS 1.6 thật và cho kết quả giống hệt trình mô phỏng `tools/rvsim.py`.
-- Lý do tồn tại `tools/rvsim.py`: khi chạy RARS 1.6 ở chế độ dòng lệnh (`java -jar rars.jar file.s`), lệnh hệ thống `ecall` 5 đọc `stdin` qua console riêng của RARS nên dữ liệu pipe hoặc redirect từ shell không được nhận (ngay cả chương trình thử 2 dòng cũng báo `"invalid integer input"`). Vì vậy, `tools/rvsim.py` được viết bằng Python để thông dịch đúng tập lệnh mà backend phát ra (`li`, `la`, `mv`, `addi`, `add`, `sub`, `mul`, `div`, `xor`, `xori`, `slt`, `sltu`, `sltiu`, `lw`, `sw`, `beq`, `bne`, `jal`, `j`, `jr`, `call`, `ret`, `ecall`) và báo lỗi ngay nếu gặp lệnh ngoài danh sách này để tránh tính sai âm thầm.
+Điểm đáng chú ý:
+- Với `main`, nếu chương trình không có khai báo hàm/thủ tục con (như `swap.kpl`), trình biên dịch **không** phát lệnh nhảy `j` thừa ở đầu `main`.
+- Nếu `extra == 0` (block không có biến cục bộ hay ô tạm), lệnh cấp phát phần mở rộng frame được vá thành chuỗi rỗng và bỏ qua khi xuất `.s`.
 
-## 12. Hạn chế
+---
 
-- Backend không sử dụng thanh ghi `sp` của RISC-V; toàn bộ ngăn xếp đặt tại vùng `.data` tĩnh kích thước 256 KB (65536 từ). Chương trình có độ sâu đệ quy hoặc tổng kích thước khung vượt quá 65536 từ sẽ bị tràn mà không có kiểm tra tràn ngăn xếp lúc chạy.
-- Không có kiểm tra tràn số nguyên và không có bước tối ưu thanh ghi; mã được sinh theo hướng dịch thẳng (straightforward translation) từ lệnh máy ngăn xếp để ưu tiên tính đúng đắn và khả năng đối chiếu với máy ngăn xếp tham chiếu.
-- Không hỗ trợ các tính năng ngoài đặc tả KPL như con trỏ, kiểu số thực, hay nhập/xuất chuỗi ký tự.
+## 6. Tối ưu sinh mã trực tiếp
+
+1. **Biểu diễn đa trạng thái `Val` (`VAL_IMM`, `VAL_REG`, `VAL_SPILL`)**:
+   - **Constant folding**: biểu thức gồm các hằng (ví dụ `sum 10, 20`, `2 + 3 * 4`) được tính ngay lúc biên dịch thành một hằng `VAL_IMM` duy nhất.
+   - **Toán hạng tức thì**: `x + 1` → `addi t0, t0, 1`; `x - 1` → `addi t0, t0, -1`; nhân với `2`/`4`/`8` hoặc nhân chỉ số mảng 4/8/16 byte → `slli`.
+   - **Gán và so sánh với `0`**: dùng thẳng thanh ghi `zero` (`sw zero, ...`, `bne t0, zero, .L2`), không cần nạp `li ..., 0`.
+2. **Rẽ nhánh trực tiếp (`genBranchIfFalse`)**:
+   - `IF`, `WHILE`, `FOR` không tạo giá trị boolean `0`/`1` trung gian mà phát thẳng lệnh nhánh đảo điều kiện (`beq`, `bne`, `blt`, `bge`, `ble`, `bgt`).
+3. **Cấp phát ô tạm theo khối và tái sử dụng (`saveTempTop` / `restoreTempTop`)**:
+   - Mỗi câu lệnh lưu lại `tempTop` trước khi biên dịch và khôi phục lại sau khi kết thúc, giúp các ô tạm (spill biểu thức, địa chỉ mảng trong `FOR`/gán nhiều biến) được tái sử dụng tối đa giữa các câu lệnh nối tiếp.
+4. **Xử lý offset vượt 12 bit (`[-2048, 2047]`)**:
+   - Các hàm `emitAddImm`, `emitLoadOffset`, `emitStoreOffset` tự động chuyển sang `li t6, offset; add ...` (hoặc dùng `t5` làm thanh ghi phụ nếu thanh ghi nền đang là `t6`) khi frame chứa mảng lớn như `example8.kpl` (> 4000 byte).
+
+---
+
+## 7. Hai tính năng mở rộng
+
+### 7.1. Gán đồng thời nhiều biến (`x, y, ... := e1, e2, ...`)
+
+- **Nhận diện cú pháp**: `scanner.c` cung cấp bộ đệm stack token và hàm `peekTokenAfterIndexes()` bỏ qua toàn bộ cặp ngoặc chỉ số mảng `(. ... .)` rồi kiểm tra token tiếp theo có phải dấu phẩy `,` hay không. Nhờ đó `A(.I.) := 5` không bị nhầm với gán nhiều biến.
+- **Sinh mã tối ưu**:
+  - Biến vô hướng bên trái (`LVAL_LOCAL`, `LVAL_REF_PARAM`) không phát bất kỳ lệnh nào khi đọc vế trái.
+  - Phần tử mảng bên trái (`LVAL_ADDR`) được tính địa chỉ trước để bảo toàn chỉ số cũ nếu chính biến chỉ số bị thay đổi.
+  - Toàn bộ vế phải được đánh giá vào thanh ghi `t0`–`t4` (chỉ spill vào frame khi số lượng biến lớn), kiểm tra khớp số lượng (`ERR_ASSIGN_COUNT_INCONSISTENCY`) và khớp kiểu từng cặp, rồi mới lưu đồng loạt vào vế trái.
+  - Ví dụ `X, Y := Y, X;` chỉ sinh đúng **4 lệnh**:
+    ```asm
+    lw t0, -24(s0)
+    lw t1, -20(s0)
+    sw t0, -20(s0)
+    sw t1, -24(s0)
+    ```
+
+### 7.2. Toán tử `sum <E>, <E>, ...`
+
+- `sum` được xử lý như **từ khóa theo ngữ cảnh** qua `isSumOperator()` trong `semantics.c`: chỉ hiểu là toán tử khi `lookupObject("SUM") == NULL` (không có biến/hàm nào tên `SUM` ở phạm vi hiện tại hoặc bao ngoài). Nhờ vậy `example4.kpl` (khai báo `FUNCTION SUM : INTEGER`) vẫn hoạt động bình thường.
+- Trong `compileSumFactor()`, từng biểu thức được kiểm tra kiểu nguyên (`checkIntType`) và cộng dồn trực tiếp bằng `genAdd()` (tự động gộp hằng và cộng trực tiếp trên thanh ghi).
+
+---
+
+## 8. Kiểm thử và so sánh hiệu quả
+
+- **Bộ test tự động**: `python tools/run_tests.py` biên dịch và chạy toàn bộ `example1`..`example9` trên `tools/rvsim.py`, so khớp từng byte với `tests/expected/*.txt` → **9/9 passed**.
+- **Trình mô phỏng `tools/rvsim.py`**: khởi tạo `sp` ở đỉnh vùng nhớ `DATA_BASE + DATA_SIZE - 16` (tương đương hành vi khởi tạo `sp` của RARS 1.6) và hỗ trợ đầy đủ tập lệnh RV32IM mà backend phát ra (`li`, `la`, `mv`, `addi`, `add`, `sub`, `neg`, `slli`, `mul`, `div`, `xor`, `xori`, `slt`, `sltu`, `sltiu`, `lw`, `sw`, `beq`, `bne`, `blt`, `bge`, `ble`, `bgt`, `jal`, `j`, `jr`, `call`, `ret`, `nop`, `ecall`).
+
+### So sánh kích thước mã sinh ra (Trước vs Sau)
+
+| Chương trình | Backend mô phỏng stack cũ | Backend RISC-V trực tiếp mới | Mức giảm |
+| :--- | :---: | :---: | :---: |
+| `swap.kpl` | 155 dòng | **33 dòng** | **−78.7%** |
+| `example2.kpl` (Giai thừa đệ quy) | ~170 dòng | **66 dòng** | **−61.2%** |

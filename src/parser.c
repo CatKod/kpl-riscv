@@ -2,6 +2,9 @@
  * @copyright (c) 2008, Hedspi, Hanoi University of Technology
  * @author Huu-Duc Nguyen
  * @version 1.0
+ *
+ * Modified to emit native RISC-V (RV32IM) directly via codegen.h without
+ * passing through a stack-machine intermediate representation.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +18,9 @@
 #include "debug.h"
 #include "codegen.h"
 
+#define MAX_MULTI_VARS 32
+#define MAX_CALL_ARGS  32
+
 Token *currentToken;
 Token *lookAhead;
 
@@ -24,7 +30,6 @@ extern SymTab* symtab;
 
 int isMultiAssignAhead(void) {
   Token* next = peekTokenAfterIndexes();
-
   return (next != NULL) && (next->tokenType == SB_COMMA);
 }
 
@@ -37,7 +42,6 @@ void scan(void) {
 
 void eat(TokenType tokenType) {
   if (lookAhead->tokenType == tokenType) {
-    //    printToken(lookAhead);
     scan();
   } else missingToken(tokenType, lookAhead->lineNo, lookAhead->colNo);
 }
@@ -49,15 +53,13 @@ void compileProgram(void) {
   eat(TK_IDENT);
 
   program = createProgramObject(currentToken->string);
-  program->progAttrs->codeAddress = getCurrentCodeAddress();
+  program->progAttrs->codeAddress = 0;
   enterBlock(program->progAttrs->scope);
 
   eat(SB_SEMICOLON);
 
-  compileBlock();
+  compileBlock(program, -1);
   eat(SB_PERIOD);
-
-  genHL();
 
   exitBlock();
 }
@@ -73,11 +75,11 @@ void compileConstDecls(void) {
       checkFreshIdent(currentToken->string);
       constObj = createConstantObject(currentToken->string);
       declareObject(constObj);
-      
+
       eat(SB_EQ);
       constValue = compileConstant();
       constObj->constAttrs->value = constValue;
-      
+
       eat(SB_SEMICOLON);
     } while (lookAhead->tokenType == TK_IDENT);
   }
@@ -91,18 +93,18 @@ void compileTypeDecls(void) {
     eat(KW_TYPE);
     do {
       eat(TK_IDENT);
-      
+
       checkFreshIdent(currentToken->string);
       typeObj = createTypeObject(currentToken->string);
       declareObject(typeObj);
-      
+
       eat(SB_EQ);
       actualType = compileType();
       typeObj->typeAttrs->actualType = actualType;
-      
+
       eat(SB_SEMICOLON);
     } while (lookAhead->tokenType == TK_IDENT);
-  } 
+  }
 }
 
 void compileVarDecls(void) {
@@ -118,55 +120,67 @@ void compileVarDecls(void) {
       eat(SB_COLON);
       varType = compileType();
       varObj->varAttrs->type = varType;
-      declareObject(varObj);      
+      declareObject(varObj);
       eat(SB_SEMICOLON);
     } while (lookAhead->tokenType == TK_IDENT);
-  } 
+  }
 }
 
-void compileBlock(void) {
-  RvJump* jmp;
-  int blockINT;
-  
-  jmp = genJ(DC_VALUE);
+void compileBlock(Object* owner, int entryLabel) {
+  FramePatch patch;
 
   compileConstDecls();
   compileTypeDecls();
   compileVarDecls();
-  compileSubDecls();
 
-  updateJ(jmp,getCurrentCodeAddress());
-  blockINT = genBlockINT(symtab->currentScope->frameSize);
+  if (owner->kind == OBJ_PROGRAM) {
+    if ((lookAhead->tokenType == KW_FUNCTION) || (lookAhead->tokenType == KW_PROCEDURE)) {
+      int mainBody = rvNewLabel();
+      genJump(mainBody);
+      compileSubDecls();
+      rvPlaceLabel(mainBody);
+    }
+  } else {
+    compileSubDecls();
+  }
+
+  patch = genBlockPrologue(owner, entryLabel);
 
   eat(KW_BEGIN);
   compileStatements();
   eat(KW_END);
 
-  updateBlockINT(blockINT, symtab->currentScope->frameSize);
+  if (owner->kind == OBJ_PROGRAM)
+    genProgramExit(patch);
+  else
+    genBlockEpilogue(owner, patch);
 }
 
 void compileSubDecls(void) {
   while ((lookAhead->tokenType == KW_FUNCTION) || (lookAhead->tokenType == KW_PROCEDURE)) {
     if (lookAhead->tokenType == KW_FUNCTION)
       compileFuncDecl();
-    else compileProcDecl();
+    else
+      compileProcDecl();
   }
 }
 
 void compileFuncDecl(void) {
   Object* funcObj;
   Type* returnType;
+  int entryLabel;
 
   eat(KW_FUNCTION);
   eat(TK_IDENT);
 
   checkFreshIdent(currentToken->string);
   funcObj = createFunctionObject(currentToken->string);
-  funcObj->funcAttrs->codeAddress = getCurrentCodeAddress();
+  entryLabel = rvNewLabel();
+  funcObj->funcAttrs->codeAddress = entryLabel;
   declareObject(funcObj);
 
   enterBlock(funcObj->funcAttrs->scope);
-  
+
   compileParams();
 
   eat(SB_COLON);
@@ -175,9 +189,8 @@ void compileFuncDecl(void) {
 
   eat(SB_SEMICOLON);
 
-  compileBlock();
+  compileBlock(funcObj, entryLabel);
 
-  genEF();
   eat(SB_SEMICOLON);
 
   exitBlock();
@@ -185,13 +198,15 @@ void compileFuncDecl(void) {
 
 void compileProcDecl(void) {
   Object* procObj;
+  int entryLabel;
 
   eat(KW_PROCEDURE);
   eat(TK_IDENT);
 
   checkFreshIdent(currentToken->string);
   procObj = createProcedureObject(currentToken->string);
-  procObj->procAttrs->codeAddress = getCurrentCodeAddress();
+  entryLabel = rvNewLabel();
+  procObj->procAttrs->codeAddress = entryLabel;
   declareObject(procObj);
 
   enterBlock(procObj->procAttrs->scope);
@@ -199,16 +214,16 @@ void compileProcDecl(void) {
   compileParams();
 
   eat(SB_SEMICOLON);
-  compileBlock();
 
-  genEP();
+  compileBlock(procObj, entryLabel);
+
   eat(SB_SEMICOLON);
 
   exitBlock();
 }
 
 ConstantValue* compileUnsignedConstant(void) {
-  ConstantValue* constValue;
+  ConstantValue* constValue = NULL;
   Object* obj;
 
   switch (lookAhead->tokenType) {
@@ -218,10 +233,8 @@ ConstantValue* compileUnsignedConstant(void) {
     break;
   case TK_IDENT:
     eat(TK_IDENT);
-
     obj = checkDeclaredConstant(currentToken->string);
     constValue = duplicateConstantValue(obj->constAttrs->value);
-
     break;
   case TK_CHAR:
     eat(TK_CHAR);
@@ -259,7 +272,7 @@ ConstantValue* compileConstant(void) {
 }
 
 ConstantValue* compileConstant2(void) {
-  ConstantValue* constValue;
+  ConstantValue* constValue = NULL;
   Object* obj;
 
   switch (lookAhead->tokenType) {
@@ -273,7 +286,7 @@ ConstantValue* compileConstant2(void) {
     if (obj->constAttrs->value->type == TP_INT)
       constValue = duplicateConstantValue(obj->constAttrs->value);
     else
-      error(ERR_UNDECLARED_INT_CONSTANT,currentToken->lineNo, currentToken->colNo);
+      error(ERR_UNDECLARED_INT_CONSTANT, currentToken->lineNo, currentToken->colNo);
     break;
   default:
     error(ERR_INVALID_CONSTANT, lookAhead->lineNo, lookAhead->colNo);
@@ -283,18 +296,18 @@ ConstantValue* compileConstant2(void) {
 }
 
 Type* compileType(void) {
-  Type* type;
+  Type* type = NULL;
   Type* elementType;
   int arraySize;
   Object* obj;
 
   switch (lookAhead->tokenType) {
-  case KW_INTEGER: 
+  case KW_INTEGER:
     eat(KW_INTEGER);
-    type =  makeIntType();
+    type = makeIntType();
     break;
-  case KW_CHAR: 
-    eat(KW_CHAR); 
+  case KW_CHAR:
+    eat(KW_CHAR);
     type = makeCharType();
     break;
   case KW_ARRAY:
@@ -322,15 +335,15 @@ Type* compileType(void) {
 }
 
 Type* compileBasicType(void) {
-  Type* type;
+  Type* type = NULL;
 
   switch (lookAhead->tokenType) {
-  case KW_INTEGER: 
-    eat(KW_INTEGER); 
+  case KW_INTEGER:
+    eat(KW_INTEGER);
     type = makeIntType();
     break;
-  case KW_CHAR: 
-    eat(KW_CHAR); 
+  case KW_CHAR:
+    eat(KW_CHAR);
     type = makeCharType();
     break;
   default:
@@ -380,167 +393,168 @@ void compileStatements(void) {
 }
 
 void compileStatement(void) {
+  int savedTemp = saveTempTop();
+
   switch (lookAhead->tokenType) {
   case TK_IDENT:
     if (isMultiAssignAhead())
       compileMultiAssignSt();
     else
       compileAssignSt();
+    regReset();
+    rvEmitBlank();
     break;
   case KW_CALL:
     compileCallSt();
+    regReset();
+    rvEmitBlank();
     break;
   case KW_BEGIN:
     compileGroupSt();
     break;
   case KW_IF:
     compileIfSt();
+    rvEmitBlank();
     break;
   case KW_WHILE:
     compileWhileSt();
+    rvEmitBlank();
     break;
   case KW_FOR:
     compileForSt();
+    rvEmitBlank();
     break;
     // EmptySt needs to check FOLLOW tokens
   case SB_SEMICOLON:
   case KW_END:
   case KW_ELSE:
     break;
-    // Error occurs
   default:
     error(ERR_INVALID_STATEMENT, lookAhead->lineNo, lookAhead->colNo);
     break;
   }
+
+  restoreTempTop(savedTemp);
 }
 
-Type* compileLValue(void) {
+LValue compileLValue(Type** outType) {
   eat(TK_IDENT);
-  return compileLValueAfterIdent();
+  return compileLValueAfterIdent(outType);
 }
 
-Type* compileLValueAfterIdent(void) {
+LValue compileLValueAfterIdent(Type** outType) {
   Object* var;
   Type* varType = NULL;
+  LValue lv;
 
   var = checkDeclaredLValueIdent(currentToken->string);
+  lv = genLValueBase(var);
 
   switch (var->kind) {
   case OBJ_VARIABLE:
-    genVariableAddress(var);
-
     if (var->varAttrs->type->typeClass == TP_ARRAY) {
-      varType = compileIndexes(var->varAttrs->type);
-    }
-    else
+      Val baseAddr = genLValueAddr(lv);
+      lv.kind = LVAL_ADDR;
+      lv.addr = compileIndexes(var->varAttrs->type, baseAddr, &varType);
+    } else {
       varType = var->varAttrs->type;
+    }
     break;
   case OBJ_PARAMETER:
-    if (var->paramAttrs->kind == PARAM_VALUE)
-      genParameterAddress(var);
-    else genParameterValue(var);
-
     varType = var->paramAttrs->type;
     break;
   case OBJ_FUNCTION:
-    genReturnValueAddress(var);
     varType = var->funcAttrs->returnType;
     break;
-  default: 
-    error(ERR_INVALID_LVALUE,currentToken->lineNo, currentToken->colNo);
+  default:
+    error(ERR_INVALID_LVALUE, currentToken->lineNo, currentToken->colNo);
   }
 
-  return varType;
+  *outType = varType;
+  return lv;
 }
 
 void compileAssignSt(void) {
-  Type* varType;
-  Type* expType;
+  Type* varType = NULL;
+  Type* expType = NULL;
+  LValue lv;
+  Val expVal;
 
-  varType = compileLValue();
-  
+  lv = compileLValue(&varType);
+  if (lv.kind == LVAL_ADDR && regFreeCount() <= 2) {
+    lv = lvalueSpillAddr(lv);
+  }
+
   eat(SB_ASSIGN);
-  expType = compileExpression();
+  expVal = compileExpression(&expType);
   checkTypeEquality(varType, expType);
 
-  genST();
-}
-
-#define MAX_MULTI_VARS 32
-
-int compileMultiVarList(Type* varTypes[], int maxVars) {
-  int n = 0;
-  do {
-    genLA(0, tempAddrSlot(n));
-    eat(TK_IDENT);
-    varTypes[n] = compileLValueAfterIdent();
-    genST();
-    n ++;
-    if (lookAhead->tokenType == SB_COMMA) {
-      eat(SB_COMMA);
-    } else break;
-  } while (n < maxVars);
-  return n;
-}
-
-int compileMultiExpList(Type* expTypes[], int maxExps) {
-  int n = 0;
-  do {
-    genLA(0, tempValSlot(n));
-    expTypes[n] = compileExpression();
-    genST();
-    n ++;
-    if (lookAhead->tokenType == SB_COMMA) {
-      eat(SB_COMMA);
-    } else break;
-  } while (n < maxExps);
-  return n;
+  genStoreLValue(lv, expVal);
 }
 
 void compileMultiAssignSt(void) {
-  Type* varTypes[MAX_MULTI_VARS];
-  Type* expTypes[MAX_MULTI_VARS];
-  int nVars, nExps;
+  LValue lhs[MAX_MULTI_VARS];
+  Type*  varTypes[MAX_MULTI_VARS];
+  Val    rhs[MAX_MULTI_VARS];
+  Type*  expTypes[MAX_MULTI_VARS];
+  int nVars = 0, nExps = 0;
   int i;
 
-  ensureTempPool(MAX_MULTI_VARS);
-
-  nVars = compileMultiVarList(varTypes, MAX_MULTI_VARS);
+  /* 1. Parse LHS variables; keep scalar lvalues zero-cost, spill array addrs if tight */
+  do {
+    eat(TK_IDENT);
+    lhs[nVars] = compileLValueAfterIdent(&varTypes[nVars]);
+    if (lhs[nVars].kind == LVAL_ADDR && regFreeCount() <= 2) {
+      lhs[nVars] = lvalueSpillAddr(lhs[nVars]);
+    }
+    nVars++;
+    if (lookAhead->tokenType == SB_COMMA) {
+      eat(SB_COMMA);
+    } else break;
+  } while (nVars < MAX_MULTI_VARS);
 
   eat(SB_ASSIGN);
 
-  nExps = compileMultiExpList(expTypes, MAX_MULTI_VARS);
+  /* 2. Evaluate all RHS expressions into registers (spilling only if regs get tight) */
+  do {
+    rhs[nExps] = compileExpression(&expTypes[nExps]);
+    if (regFreeCount() <= 2) {
+      rhs[nExps] = valSpill(rhs[nExps]);
+    }
+    nExps++;
+    if (lookAhead->tokenType == SB_COMMA) {
+      eat(SB_COMMA);
+    } else break;
+  } while (nExps < MAX_MULTI_VARS);
 
+  /* 3. Semantic checks */
   if (nVars != nExps)
     error(ERR_ASSIGN_COUNT_INCONSISTENCY, currentToken->lineNo, currentToken->colNo);
 
-  for (i = 0; i < nVars; i ++)
+  for (i = 0; i < nVars; i++)
     checkTypeEquality(varTypes[i], expTypes[i]);
 
-  for (i = 0; i < nVars; i ++) {
-    genLV(0, tempAddrSlot(i));
-    genLV(0, tempValSlot(i));
-    genST();
+  /* 4. Store all RHS values into their corresponding LHS targets */
+  for (i = 0; i < nVars; i++) {
+    genStoreLValue(lhs[i], rhs[i]);
   }
 }
 
 void compileCallSt(void) {
   Object* proc;
+  Val args[MAX_CALL_ARGS];
+  int argCount;
 
   eat(KW_CALL);
   eat(TK_IDENT);
 
   proc = checkDeclaredProcedure(currentToken->string);
+  argCount = compileArguments(proc->procAttrs->paramList, args, MAX_CALL_ARGS);
 
-  
   if (isPredefinedProcedure(proc)) {
-    compileArguments(proc->procAttrs->paramList);
-    genPredefinedProcedureCall(proc);
+    genPredefinedProcCall(proc, args, argCount);
   } else {
-    genINT(RESERVED_WORDS);
-    compileArguments(proc->procAttrs->paramList);
-    genDCT( RESERVED_WORDS + proc->procAttrs->paramCount);
-    genProcedureCall(proc);
+    genProcCall(proc, args, argCount);
   }
 }
 
@@ -551,121 +565,126 @@ void compileGroupSt(void) {
 }
 
 void compileIfSt(void) {
-  RvJump* fjInstruction;
-  RvJump* jInstruction;
+  int falseLabel = rvNewLabel();
 
   eat(KW_IF);
-  compileCondition();
+  compileCondition(falseLabel);
   eat(KW_THEN);
 
-  fjInstruction = genFJ(DC_VALUE);
   compileStatement();
   if (lookAhead->tokenType == KW_ELSE) {
-    jInstruction = genJ(DC_VALUE);
-    updateFJ(fjInstruction, getCurrentCodeAddress());
+    int endLabel = rvNewLabel();
+    genJump(endLabel);
+    rvPlaceLabel(falseLabel);
     eat(KW_ELSE);
     compileStatement();
-    updateJ(jInstruction, getCurrentCodeAddress());
+    rvPlaceLabel(endLabel);
   } else {
-    updateFJ(fjInstruction, getCurrentCodeAddress());
+    rvPlaceLabel(falseLabel);
   }
 }
 
 void compileWhileSt(void) {
-  CodeAddress beginWhile;
-  RvJump* fjInstruction;
+  int beginWhile = rvNewLabel();
+  int endWhile = rvNewLabel();
 
-  beginWhile = getCurrentCodeAddress();
+  rvPlaceLabel(beginWhile);
   eat(KW_WHILE);
-  compileCondition();
-  fjInstruction = genFJ(DC_VALUE);
+  compileCondition(endWhile);
   eat(KW_DO);
   compileStatement();
-  genJ(beginWhile);
-  updateFJ(fjInstruction, getCurrentCodeAddress());
+  genJump(beginWhile);
+  rvPlaceLabel(endWhile);
 }
 
 void compileForSt(void) {
-  CodeAddress beginLoop;
-  RvJump* fjInstruction;
-  Type* varType;
-  Type *type;
+  int beginLoop = rvNewLabel();
+  int endLoop = rvNewLabel();
+  Type* varType = NULL;
+  Type* type = NULL;
+  LValue lv;
+  Val initVal, curVal, limitVal, nextVal;
 
   eat(KW_FOR);
 
-  varType = compileLValue();
-  eat(SB_ASSIGN);
+  lv = compileLValue(&varType);
+  /* If loop var is an array element, spill its address so it persists across the body */
+  if (lv.kind == LVAL_ADDR) {
+    lv = lvalueSpillAddr(lv);
+  }
 
-  genCV();
-  type = compileExpression();
+  eat(SB_ASSIGN);
+  initVal = compileExpression(&type);
   checkTypeEquality(varType, type);
-  genST();
-  genCV();
-  genLI();
-  beginLoop = getCurrentCodeAddress();
+  genStoreLValue(lv, initVal);
+
+  rvPlaceLabel(beginLoop);
   eat(KW_TO);
 
-  type = compileExpression();
+  curVal = genLoadLValue(lv);
+  if (regFreeCount() <= 1) curVal = valSpill(curVal);
+  limitVal = compileExpression(&type);
   checkTypeEquality(varType, type);
-  genLE();
-  fjInstruction = genFJ(DC_VALUE);
+  genBranchIfFalse(SB_LE, curVal, limitVal, endLoop);
 
   eat(KW_DO);
   compileStatement();
 
-  genCV();  
-  genCV();
-  genLI();
-  genLC(1);
-  genAD();
-  genST();
+  nextVal = genLoadLValue(lv);
+  nextVal = genAdd(nextVal, valImm(1));
+  genStoreLValue(lv, nextVal);
 
-  genCV();
-  genLI();
-
-  genJ(beginLoop);
-  updateFJ(fjInstruction, getCurrentCodeAddress());
-  genDCT(1);
-
+  genJump(beginLoop);
+  rvPlaceLabel(endLoop);
 }
 
-void compileArgument(Object* param) {
-  Type* type;
+Val compileArgument(Object* param) {
+  Type* type = NULL;
+  Val v;
 
   if (param->paramAttrs->kind == PARAM_VALUE) {
-    type = compileExpression();
+    v = compileExpression(&type);
     checkTypeEquality(type, param->paramAttrs->type);
   } else {
-    type = compileLValue();
+    LValue lv = compileLValue(&type);
     checkTypeEquality(type, param->paramAttrs->type);
+    v = genLValueAddr(lv);
   }
+  return v;
 }
 
-void compileArguments(ObjectNode* paramList) {
+int compileArguments(ObjectNode* paramList, Val args[], int maxArgs) {
   ObjectNode* node = paramList;
+  int count = 0;
 
   switch (lookAhead->tokenType) {
   case SB_LPAR:
     eat(SB_LPAR);
     if (node == NULL)
       error(ERR_PARAMETERS_ARGUMENTS_INCONSISTENCY, currentToken->lineNo, currentToken->colNo);
-    compileArgument(node->object);
+    args[count] = compileArgument(node->object);
+    if (regFreeCount() <= 1) args[count] = valSpill(args[count]);
+    count++;
     node = node->next;
 
     while (lookAhead->tokenType == SB_COMMA) {
       eat(SB_COMMA);
       if (node == NULL)
-	error(ERR_PARAMETERS_ARGUMENTS_INCONSISTENCY, currentToken->lineNo, currentToken->colNo);
-      compileArgument(node->object);
+        error(ERR_PARAMETERS_ARGUMENTS_INCONSISTENCY, currentToken->lineNo, currentToken->colNo);
+      if (count < maxArgs) {
+        args[count] = compileArgument(node->object);
+        if (regFreeCount() <= 1) args[count] = valSpill(args[count]);
+        count++;
+      }
       node = node->next;
     }
 
     if (node != NULL)
       error(ERR_PARAMETERS_ARGUMENTS_INCONSISTENCY, currentToken->lineNo, currentToken->colNo);
-    
+
     eat(SB_RPAR);
     break;
-    // Check FOLLOW set 
+    // Check FOLLOW set
   case SB_TIMES:
   case SB_SLASH:
   case SB_PLUS:
@@ -689,124 +708,91 @@ void compileArguments(ObjectNode* paramList) {
   default:
     error(ERR_INVALID_ARGUMENTS, lookAhead->lineNo, lookAhead->colNo);
   }
+  return count;
 }
 
-void compileCondition(void) {
-  Type* type1;
-  Type* type2;
+void compileCondition(int falseLabel) {
+  Type* type1 = NULL;
+  Type* type2 = NULL;
   TokenType op;
+  Val left, right;
 
-  type1 = compileExpression();
+  left = compileExpression(&type1);
   checkBasicType(type1);
+  if (regFreeCount() <= 1) left = valSpill(left);
 
   op = lookAhead->tokenType;
   switch (op) {
-  case SB_EQ:
-    eat(SB_EQ);
-    break;
-  case SB_NEQ:
-    eat(SB_NEQ);
-    break;
-  case SB_LE:
-    eat(SB_LE);
-    break;
-  case SB_LT:
-    eat(SB_LT);
-    break;
-  case SB_GE:
-    eat(SB_GE);
-    break;
-  case SB_GT:
-    eat(SB_GT);
-    break;
+  case SB_EQ:  eat(SB_EQ);  break;
+  case SB_NEQ: eat(SB_NEQ); break;
+  case SB_LE:  eat(SB_LE);  break;
+  case SB_LT:  eat(SB_LT);  break;
+  case SB_GE:  eat(SB_GE);  break;
+  case SB_GT:  eat(SB_GT);  break;
   default:
     error(ERR_INVALID_COMPARATOR, lookAhead->lineNo, lookAhead->colNo);
   }
 
-  type2 = compileExpression();
-  checkTypeEquality(type1,type2);
+  right = compileExpression(&type2);
+  checkTypeEquality(type1, type2);
 
-  switch (op) {
-  case SB_EQ:
-    genEQ();
-    break;
-  case SB_NEQ:
-    genNE();
-    break;
-  case SB_LE:
-    genLE();
-    break;
-  case SB_LT:
-    genLT();
-    break;
-  case SB_GE:
-    genGE();
-    break;
-  case SB_GT:
-    genGT();
-    break;
-  default:
-    break;
-  }
-
+  genBranchIfFalse(op, left, right, falseLabel);
 }
 
-Type* compileExpression(void) {
-  Type* type;
-  
+Val compileExpression(Type** outType) {
+  Type* type = NULL;
+  Val v;
+
   switch (lookAhead->tokenType) {
   case SB_PLUS:
     eat(SB_PLUS);
-    type = compileExpression2();
+    v = compileExpression2(&type);
     checkIntType(type);
     break;
   case SB_MINUS:
     eat(SB_MINUS);
-    type = compileExpression2();
+    v = compileExpression2(&type);
     checkIntType(type);
-    genNEG();
+    v = genNeg(v);
     break;
   default:
-    type = compileExpression2();
+    v = compileExpression2(&type);
+    break;
   }
-  return type;
+  *outType = type;
+  return v;
 }
 
-Type* compileExpression2(void) {
-  Type* type;
+Val compileExpression2(Type** outType) {
+  Type* type = NULL;
+  Val v;
 
-  type = compileTerm();
-  type = compileExpression3(type);
-
-  return type;
+  v = compileTerm(&type);
+  v = compileExpression3(type, v, outType);
+  return v;
 }
 
-
-Type* compileExpression3(Type* argType1) {
-  Type* argType2;
-  Type* resultType;
+Val compileExpression3(Type* argType1, Val lhs, Type** outType) {
+  Type* argType2 = NULL;
+  Val rhs;
 
   switch (lookAhead->tokenType) {
   case SB_PLUS:
     eat(SB_PLUS);
     checkIntType(argType1);
-    argType2 = compileTerm();
+    if (regFreeCount() <= 1) lhs = valSpill(lhs);
+    rhs = compileTerm(&argType2);
     checkIntType(argType2);
-
-    genAD();
-
-    resultType = compileExpression3(argType1);
-    break;
+    lhs = genAdd(lhs, rhs);
+    return compileExpression3(argType1, lhs, outType);
   case SB_MINUS:
     eat(SB_MINUS);
     checkIntType(argType1);
-    argType2 = compileTerm();
+    if (regFreeCount() <= 1) lhs = valSpill(lhs);
+    rhs = compileTerm(&argType2);
     checkIntType(argType2);
-
-    genSB();
-
-    resultType = compileExpression3(argType1);
-    break;
+    lhs = genSub(lhs, rhs);
+    return compileExpression3(argType1, lhs, outType);
     // check the FOLLOW set
   case KW_TO:
   case KW_DO:
@@ -823,47 +809,45 @@ Type* compileExpression3(Type* argType1) {
   case KW_END:
   case KW_ELSE:
   case KW_THEN:
-    resultType = argType1;
-    break;
+    *outType = argType1;
+    return lhs;
   default:
     error(ERR_INVALID_EXPRESSION, lookAhead->lineNo, lookAhead->colNo);
   }
-  return resultType;
+  *outType = argType1;
+  return lhs;
 }
 
-Type* compileTerm(void) {
-  Type* type;
-  type = compileFactor();
-  type = compileTerm2(type);
+Val compileTerm(Type** outType) {
+  Type* type = NULL;
+  Val v;
 
-  return type;
+  v = compileFactor(&type);
+  v = compileTerm2(type, v, outType);
+  return v;
 }
 
-Type* compileTerm2(Type* argType1) {
-  Type* argType2;
-  Type* resultType;
+Val compileTerm2(Type* argType1, Val lhs, Type** outType) {
+  Type* argType2 = NULL;
+  Val rhs;
 
   switch (lookAhead->tokenType) {
   case SB_TIMES:
     eat(SB_TIMES);
     checkIntType(argType1);
-    argType2 = compileFactor();
+    if (regFreeCount() <= 1) lhs = valSpill(lhs);
+    rhs = compileFactor(&argType2);
     checkIntType(argType2);
-
-    genML();
-
-    resultType = compileTerm2(argType1);
-    break;
+    lhs = genMul(lhs, rhs);
+    return compileTerm2(argType1, lhs, outType);
   case SB_SLASH:
     eat(SB_SLASH);
     checkIntType(argType1);
-    argType2 = compileFactor();
+    if (regFreeCount() <= 1) lhs = valSpill(lhs);
+    rhs = compileFactor(&argType2);
     checkIntType(argType2);
-
-    genDV();
-
-    resultType = compileTerm2(argType1);
-    break;
+    lhs = genDiv(lhs, rhs);
+    return compileTerm2(argType1, lhs, outType);
     // check the FOLLOW set
   case SB_PLUS:
   case SB_MINUS:
@@ -882,50 +866,55 @@ Type* compileTerm2(Type* argType1) {
   case KW_END:
   case KW_ELSE:
   case KW_THEN:
-    resultType = argType1;
-    break;
+    *outType = argType1;
+    return lhs;
   default:
     error(ERR_INVALID_TERM, lookAhead->lineNo, lookAhead->colNo);
   }
-  return resultType;
+  *outType = argType1;
+  return lhs;
 }
 
-Type* compileSumFactor(void) {
-  Type* type;
-  Type* expType;
+Val compileSumFactor(Type** outType) {
+  Type* type = NULL;
+  Type* expType = NULL;
+  Val acc, rhs;
 
-  type = compileExpression();
+  acc = compileExpression(&type);
   checkIntType(type);
 
   while (lookAhead->tokenType == SB_COMMA) {
     eat(SB_COMMA);
-    expType = compileExpression();
+    if (regFreeCount() <= 1) acc = valSpill(acc);
+    rhs = compileExpression(&expType);
     checkIntType(expType);
-    genAD();
+    acc = genAdd(acc, rhs);
   }
 
-  return intType;
+  *outType = intType;
+  return acc;
 }
 
-Type* compileFactor(void) {
-  Type* type;
+Val compileFactor(Type** outType) {
+  Type* type = NULL;
   Object* obj;
+  Val v = valImm(0);
 
   switch (lookAhead->tokenType) {
   case TK_NUMBER:
     eat(TK_NUMBER);
     type = intType;
-    genLC(currentToken->value);
+    v = valImm(currentToken->value);
     break;
   case TK_CHAR:
     eat(TK_CHAR);
     type = charType;
-    genLC(currentToken->value);
+    v = valImm(currentToken->value);
     break;
   case TK_IDENT:
     if (strcmp(lookAhead->string, "SUM") == 0 && isSumOperator(lookAhead->string)) {
       eat(TK_IDENT);
-      type = compileSumFactor();
+      v = compileSumFactor(&type);
       break;
     }
     eat(TK_IDENT);
@@ -935,81 +924,86 @@ Type* compileFactor(void) {
     case OBJ_CONSTANT:
       switch (obj->constAttrs->value->type) {
       case TP_INT:
-	type = intType;
-	genLC(obj->constAttrs->value->intValue);
-	break;
+        type = intType;
+        v = valImm(obj->constAttrs->value->intValue);
+        break;
       case TP_CHAR:
-	type = charType;
-	genLC(obj->constAttrs->value->charValue);
-	break;
+        type = charType;
+        v = valImm(obj->constAttrs->value->charValue);
+        break;
       default:
-	break;
+        break;
       }
       break;
     case OBJ_VARIABLE:
       if (obj->varAttrs->type->typeClass == TP_ARRAY) {
-	genVariableAddress(obj);
-	type = compileIndexes(obj->varAttrs->type);
-	genLI();
+        LValue lv = genLValueBase(obj);
+        Val baseAddr = genLValueAddr(lv);
+        LValue elemLv;
+        elemLv.kind = LVAL_ADDR;
+        elemLv.level = 0;
+        elemLv.byteOffset = 0;
+        elemLv.addr = compileIndexes(obj->varAttrs->type, baseAddr, &type);
+        v = genLoadLValue(elemLv);
       } else {
-	type = obj->varAttrs->type;
-	genVariableValue(obj);
+        LValue lv = genLValueBase(obj);
+        type = obj->varAttrs->type;
+        v = genLoadLValue(lv);
       }
       break;
-    case OBJ_PARAMETER:
+    case OBJ_PARAMETER: {
+      LValue lv = genLValueBase(obj);
       type = obj->paramAttrs->type;
-      genParameterValue(obj);
-      if (obj->paramAttrs->kind == PARAM_REFERENCE)
-	genLI();
+      v = genLoadLValue(lv);
       break;
-    case OBJ_FUNCTION:
+    }
+    case OBJ_FUNCTION: {
+      Val args[MAX_CALL_ARGS];
+      int argCount = compileArguments(obj->funcAttrs->paramList, args, MAX_CALL_ARGS);
       if (isPredefinedFunction(obj)) {
-	compileArguments(obj->funcAttrs->paramList);
-	genPredefinedFunctionCall(obj);
+        v = genPredefinedFuncCall(obj);
       } else {
-	genINT(4);
-	compileArguments(obj->funcAttrs->paramList);
-	genDCT(4+obj->funcAttrs->paramCount);
-	genFunctionCall(obj);
+        v = genFuncCall(obj, args, argCount);
       }
       type = obj->funcAttrs->returnType;
       break;
-    default: 
-      error(ERR_INVALID_FACTOR,currentToken->lineNo, currentToken->colNo);
+    }
+    default:
+      error(ERR_INVALID_FACTOR, currentToken->lineNo, currentToken->colNo);
       break;
     }
     break;
   case SB_LPAR:
     eat(SB_LPAR);
-    type = compileExpression();
+    v = compileExpression(&type);
     eat(SB_RPAR);
     break;
   default:
     error(ERR_INVALID_FACTOR, lookAhead->lineNo, lookAhead->colNo);
   }
-  
-  return type;
+
+  *outType = type;
+  return v;
 }
 
-Type* compileIndexes(Type* arrayType) {
-  Type* type;
+Val compileIndexes(Type* arrayType, Val baseAddr, Type** outType) {
+  Type* type = NULL;
+  Val idx;
 
-  
   while (lookAhead->tokenType == SB_LSEL) {
     eat(SB_LSEL);
-    type = compileExpression();
+    if (regFreeCount() <= 1) baseAddr = valSpill(baseAddr);
+    idx = compileExpression(&type);
     checkIntType(type);
     checkArrayType(arrayType);
 
-    /* Scale the index by the BYTE size of one element: the code generator
-     * addresses memory in bytes, unlike the stack machine which counts
-     * words. genArrayElementAddress() carries that rule. */
-    genArrayElementAddress(arrayType);
-
-    arrayType = arrayType->elementType;    eat(SB_RSEL);
+    baseAddr = genIndexStep(baseAddr, idx, arrayType);
+    arrayType = arrayType->elementType;
+    eat(SB_RSEL);
   }
   checkBasicType(arrayType);
-  return arrayType;
+  *outType = arrayType;
+  return baseAddr;
 }
 
 int compile(char *fileName) {
@@ -1029,5 +1023,4 @@ int compile(char *fileName) {
   resetTokenBuffer();
   closeInputStream();
   return IO_SUCCESS;
-
 }
