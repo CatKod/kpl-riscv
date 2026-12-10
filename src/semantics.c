@@ -146,4 +146,10 @@ void checkTypeEquality(Type* type1, Type* type2) {
     error(ERR_TYPE_INCONSISTENCY, currentToken->lineNo, currentToken->colNo);
 }
 
+int isSumOperator(char *name) {
+  if (strcmp(name, "SUM") != 0) return 0;
+  if (lookupObject(name) != NULL) return 0;
+  return 1;
+}
+
 

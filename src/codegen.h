@@ -68,6 +68,8 @@ void genLV(int level, int offset);
 void genLC(WORD constant);
 void genLI(void);
 void genINT(int delta);
+int genBlockINT(int locals);
+void updateBlockINT(int inst, int locals);
 void genDCT(int delta);
 RvJump* genJ(CodeAddress label);
 RvJump* genFJ(CodeAddress label);

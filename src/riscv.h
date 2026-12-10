@@ -52,6 +52,9 @@ RvJump *rvEmitJump(const char *fmt, ...);
 /* Bind a pending jump to a logical address. */
 void rvPatch(RvJump *inst, CodeAddress target);
 
+/* Overwrite a previously emitted assembly line at `lineIndex`. */
+void rvPatchLine(int lineIndex, const char *fmt, ...);
+
 /* Record that `target` is referenced by something other than rvPatch -- a
  * call, for example -- so rvPrint knows to emit the .L<target> label. */
 void rvMarkTarget(CodeAddress target);

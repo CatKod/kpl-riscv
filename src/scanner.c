@@ -244,6 +244,88 @@ Token* getValidToken(void) {
   return token;
 }
 
+#define TOKEN_BUFFER_SIZE 16
+
+static Token* tokenBuffer[TOKEN_BUFFER_SIZE];
+static int tokenBufferCount = 0;
+
+Token* getBufferedToken(void) {
+  Token* token;
+
+  if (tokenBufferCount > 0) {
+    tokenBufferCount --;
+    token = tokenBuffer[tokenBufferCount];
+    return token;
+  }
+  return getValidToken();
+}
+
+Token* peekNextToken(void) {
+  Token* token;
+
+  if (tokenBufferCount == 0) {
+    token = getValidToken();
+    if (tokenBufferCount < TOKEN_BUFFER_SIZE) {
+      tokenBuffer[tokenBufferCount] = token;
+      tokenBufferCount ++;
+    }
+  }
+
+  return tokenBuffer[tokenBufferCount - 1];
+}
+
+void pushBackToken(Token* token) {
+  if (tokenBufferCount < TOKEN_BUFFER_SIZE) {
+    tokenBuffer[tokenBufferCount] = token;
+    tokenBufferCount ++;
+  }
+}
+
+static void restoreTokens(Token* saved[], int savedCount) {
+  int i;
+  for (i = savedCount - 1; i >= 0; i --)
+    pushBackToken(saved[i]);
+}
+
+Token* peekTokenAfterIndexes(void) {
+  Token* saved[TOKEN_BUFFER_SIZE];
+  int savedCount = 0;
+  int depth = 0;
+  Token* result;
+
+  for (;;) {
+    Token* token = peekNextToken();
+
+    if (token == NULL) { restoreTokens(saved, savedCount); return NULL; }
+
+    if (token->tokenType == SB_LSEL) {
+      depth ++;
+    }
+    else if (token->tokenType == SB_RSEL) {
+      if (depth == 0) break;
+      depth --;
+    }
+    else if (depth == 0) {
+      break;
+    }
+
+    saved[savedCount++] = getBufferedToken();
+    if (savedCount >= TOKEN_BUFFER_SIZE) break;
+  }
+
+  result = peekNextToken();
+  restoreTokens(saved, savedCount);
+
+  return result;
+}
+
+void resetTokenBuffer(void) {
+  int i;
+  for (i = 0; i < tokenBufferCount; i++)
+    free(tokenBuffer[i]);
+  tokenBufferCount = 0;
+}
+
 
 /******************************************************************/
 

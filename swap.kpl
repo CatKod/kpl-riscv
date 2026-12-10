@@ -1,0 +1,12 @@
+PROGRAM SWAPTEST;
+VAR X : INTEGER; Y : INTEGER;
+
+BEGIN
+  X := READI;
+  Y := READI;
+  X, Y := Y, X;
+  CALL WRITEI(X); 
+  CALL WRITEC(' '); 
+  CALL WRITEI(Y); 
+  CALL WRITELN
+END. (* Swap test *)

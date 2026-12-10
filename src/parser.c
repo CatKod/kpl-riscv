@@ -5,6 +5,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "reader.h"
 #include "scanner.h"
@@ -21,10 +22,16 @@ extern Type* intType;
 extern Type* charType;
 extern SymTab* symtab;
 
+int isMultiAssignAhead(void) {
+  Token* next = peekTokenAfterIndexes();
+
+  return (next != NULL) && (next->tokenType == SB_COMMA);
+}
+
 void scan(void) {
   Token* tmp = currentToken;
   currentToken = lookAhead;
-  lookAhead = getValidToken();
+  lookAhead = getBufferedToken();
   free(tmp);
 }
 
@@ -119,6 +126,7 @@ void compileVarDecls(void) {
 
 void compileBlock(void) {
   RvJump* jmp;
+  int blockINT;
   
   jmp = genJ(DC_VALUE);
 
@@ -128,11 +136,13 @@ void compileBlock(void) {
   compileSubDecls();
 
   updateJ(jmp,getCurrentCodeAddress());
-  genINT(symtab->currentScope->frameSize);
+  blockINT = genBlockINT(symtab->currentScope->frameSize);
 
   eat(KW_BEGIN);
   compileStatements();
   eat(KW_END);
+
+  updateBlockINT(blockINT, symtab->currentScope->frameSize);
 }
 
 void compileSubDecls(void) {
@@ -372,7 +382,10 @@ void compileStatements(void) {
 void compileStatement(void) {
   switch (lookAhead->tokenType) {
   case TK_IDENT:
-    compileAssignSt();
+    if (isMultiAssignAhead())
+      compileMultiAssignSt();
+    else
+      compileAssignSt();
     break;
   case KW_CALL:
     compileCallSt();
@@ -402,11 +415,14 @@ void compileStatement(void) {
 }
 
 Type* compileLValue(void) {
-  Object* var;
-  Type* varType;
-
   eat(TK_IDENT);
-  
+  return compileLValueAfterIdent();
+}
+
+Type* compileLValueAfterIdent(void) {
+  Object* var;
+  Type* varType = NULL;
+
   var = checkDeclaredLValueIdent(currentToken->string);
 
   switch (var->kind) {
@@ -448,6 +464,64 @@ void compileAssignSt(void) {
   checkTypeEquality(varType, expType);
 
   genST();
+}
+
+#define MAX_MULTI_VARS 32
+
+int compileMultiVarList(Type* varTypes[], int maxVars) {
+  int n = 0;
+  do {
+    genLA(0, tempAddrSlot(n));
+    eat(TK_IDENT);
+    varTypes[n] = compileLValueAfterIdent();
+    genST();
+    n ++;
+    if (lookAhead->tokenType == SB_COMMA) {
+      eat(SB_COMMA);
+    } else break;
+  } while (n < maxVars);
+  return n;
+}
+
+int compileMultiExpList(Type* expTypes[], int maxExps) {
+  int n = 0;
+  do {
+    genLA(0, tempValSlot(n));
+    expTypes[n] = compileExpression();
+    genST();
+    n ++;
+    if (lookAhead->tokenType == SB_COMMA) {
+      eat(SB_COMMA);
+    } else break;
+  } while (n < maxExps);
+  return n;
+}
+
+void compileMultiAssignSt(void) {
+  Type* varTypes[MAX_MULTI_VARS];
+  Type* expTypes[MAX_MULTI_VARS];
+  int nVars, nExps;
+  int i;
+
+  ensureTempPool(MAX_MULTI_VARS);
+
+  nVars = compileMultiVarList(varTypes, MAX_MULTI_VARS);
+
+  eat(SB_ASSIGN);
+
+  nExps = compileMultiExpList(expTypes, MAX_MULTI_VARS);
+
+  if (nVars != nExps)
+    error(ERR_ASSIGN_COUNT_INCONSISTENCY, currentToken->lineNo, currentToken->colNo);
+
+  for (i = 0; i < nVars; i ++)
+    checkTypeEquality(varTypes[i], expTypes[i]);
+
+  for (i = 0; i < nVars; i ++) {
+    genLV(0, tempAddrSlot(i));
+    genLV(0, tempValSlot(i));
+    genST();
+  }
 }
 
 void compileCallSt(void) {
@@ -816,6 +890,23 @@ Type* compileTerm2(Type* argType1) {
   return resultType;
 }
 
+Type* compileSumFactor(void) {
+  Type* type;
+  Type* expType;
+
+  type = compileExpression();
+  checkIntType(type);
+
+  while (lookAhead->tokenType == SB_COMMA) {
+    eat(SB_COMMA);
+    expType = compileExpression();
+    checkIntType(expType);
+    genAD();
+  }
+
+  return intType;
+}
+
 Type* compileFactor(void) {
   Type* type;
   Object* obj;
@@ -832,6 +923,11 @@ Type* compileFactor(void) {
     genLC(currentToken->value);
     break;
   case TK_IDENT:
+    if (strcmp(lookAhead->string, "SUM") == 0 && isSumOperator(lookAhead->string)) {
+      eat(TK_IDENT);
+      type = compileSumFactor();
+      break;
+    }
     eat(TK_IDENT);
     obj = checkDeclaredIdent(currentToken->string);
 
@@ -921,7 +1017,7 @@ int compile(char *fileName) {
     return IO_ERROR;
 
   currentToken = NULL;
-  lookAhead = getValidToken();
+  lookAhead = getBufferedToken();
 
   initSymTab();
 
@@ -930,6 +1026,7 @@ int compile(char *fileName) {
   cleanSymTab();
   free(currentToken);
   free(lookAhead);
+  resetTokenBuffer();
   closeInputStream();
   return IO_SUCCESS;
 

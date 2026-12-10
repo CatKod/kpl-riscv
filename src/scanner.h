@@ -11,6 +11,13 @@
 
 Token* getToken(void);
 Token* getValidToken(void);
+
+Token* getBufferedToken(void);
+Token* peekNextToken(void);
+Token* peekTokenAfterIndexes(void);
+void pushBackToken(Token* token);
+void resetTokenBuffer(void);
+
 void printToken(Token *token);
 
 #endif

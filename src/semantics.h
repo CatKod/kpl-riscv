@@ -24,4 +24,6 @@ void checkArrayType(Type* type);
 void checkBasicType(Type* type);
 void checkTypeEquality(Type* type1, Type* type2);
 
+int isSumOperator(char *name);
+
 #endif

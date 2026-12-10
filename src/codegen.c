@@ -156,6 +156,19 @@ void genINT(int delta) {
   emitAddImmediate(RV_STACK_TOP, RV_STACK_TOP, wordOffset(delta));
 }
 
+/* Block INT: reserve a patchable li+add pair so tempMaxN can be added later. */
+int genBlockINT(int locals) {
+  int lineIdx = rvHere();
+  rvEmit("li t6, %d", wordOffset(locals));
+  rvEmit("add %s, %s, t6", RV_STACK_TOP, RV_STACK_TOP);
+  return lineIdx;
+}
+
+void updateBlockINT(int inst, int locals) {
+  int total = locals + symtab->currentScope->tempMaxN;
+  rvPatchLine(inst, "li t6, %d", wordOffset(total));
+}
+
 /* t := t - q */
 void genDCT(int delta) {
   emitAddImmediate(RV_STACK_TOP, RV_STACK_TOP, -wordOffset(delta));

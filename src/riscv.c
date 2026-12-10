@@ -120,6 +120,14 @@ void rvPatch(RvJump *inst, CodeAddress target) {
   }
 }
 
+void rvPatchLine(int lineIndex, const char *fmt, ...) {
+  va_list args;
+  if (lineIndex < 0 || lineIndex >= lineCount) return;
+  va_start(args, fmt);
+  vsnprintf(lines[lineIndex].text, LINE_LEN, fmt, args);
+  va_end(args);
+}
+
 void rvMarkTarget(CodeAddress target) {
   setMark(target);
 }
